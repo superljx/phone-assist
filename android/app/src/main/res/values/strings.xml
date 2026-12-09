@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">手机协助</string>
+    <string name="tap_service">手机协助 · 远程操控</string>
+    <string name="tap_description">只有你在本次屏幕共享中明确允许操控时，协助方才能点击和滑动。关闭共享即可停止。此服务不会读取界面文字。</string>
+</resources>

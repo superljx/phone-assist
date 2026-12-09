@@ -1,0 +1,24 @@
+[Unit]
+Description=Phone Assist relay
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=phone-assist
+WorkingDirectory=/opt/phone-assist/app
+ExecStart=/usr/bin/node /opt/phone-assist/app/server.mjs
+Environment=NODE_ENV=production
+Environment=PORT=8787
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

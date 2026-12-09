@@ -1,0 +1,9 @@
+{
+  "name": "phone-assist-relay",
+  "private": true,
+  "version": "0.2.2",
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "ws": "8.23.1" }
+}
