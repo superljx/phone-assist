@@ -7,6 +7,8 @@ const ID = /^[A-Za-z0-9_-]{22}$/;
 const KEY = /^[A-Za-z0-9_-]{32}$/;
 const MAX_FRAME = 768 * 1024;
 const STREAM_WINDOW = 10;
+const V4_STREAM_WINDOW = 16;
+const FRAME_PIPELINE = 6;
 const STREAM_WAIT = 2_000;
 const POLL_WAIT = 850;
 const auth = (req) => (req.headers.authorization ?? '').match(/^Bearer ([A-Za-z0-9_-]{32})$/)?.[1] ?? '';
@@ -86,11 +88,14 @@ export function makeRelay({
     s.frame = s.tap = null;
     clearTimeout(s.streamTimer);
     s.frameWait?.(404);
+    for (const finish of s.frameWaiters) finish(404);
+    s.wsPending = null;
     s.inputWait?.(404);
     for (const ws of [s.hostSocket, s.viewSocket]) ws?.terminate();
   }
 
-  const snapshot = (s) => ({ type: 'state', state: s.state, canControl: s.canTap, transport: s.transport });
+  const snapshot = (s) => ({ type: 'state', state: s.state, canControl: s.canTap, transport: s.transport,
+    ...(s.version === '4' ? { framePipeline: FRAME_PIPELINE, streamWindow: V4_STREAM_WINDOW } : {}) });
   function state(s) {
     const update = snapshot(s);
     send(s.hostSocket, update);
@@ -121,6 +126,49 @@ export function makeRelay({
     if (s.sent.at(-1) === seq) return;
     s.sent.push(seq);
     if (s.sent.length > 32) s.sent.shift();
+  }
+
+  function forward(s, packet) {
+    const viewer = s.viewSocket;
+    const window = s.version === '4' ? V4_STREAM_WINDOW : STREAM_WINDOW;
+    if (viewer?.readyState !== WebSocket.OPEN || s.outstanding.length >= window ||
+        viewer.bufferedAmount > MAX_FRAME) return false;
+    const seq = packet.readUInt32BE(0);
+    recordFrame(s, seq);
+    s.outstanding.push(seq);
+    viewer.send(packet, { binary: true });
+    return true;
+  }
+
+  function deliverFrame(s, res) {
+    recordFrame(s, s.seq);
+    reply(res, 200, s.frame, { 'Content-Type': 'application/octet-stream' });
+  }
+
+  function waitForFrame(s, res, previous) {
+    if (s.frame && s.seq > previous && s.seq > s.pipelineSent) {
+      s.pipelineSent = s.seq;
+      return deliverFrame(s, res);
+    }
+    if (s.frameWaiters.size >= FRAME_PIPELINE) throw new Reject(429);
+    const clean = () => {
+      clearTimeout(timeout);
+      return s.frameWaiters.delete(finish);
+    };
+    const finish = (status) => {
+      if (res.destroyed) { clean(); return false; }
+      if (!status && (s.seq <= previous || s.seq <= s.pipelineSent)) return false;
+      if (!clean()) return false;
+      if (status) reply(res, status);
+      else {
+        s.pipelineSent = s.seq;
+        deliverFrame(s, res);
+      }
+      return true;
+    };
+    const timeout = setTimeout(() => finish(204), POLL_WAIT).unref();
+    s.frameWaiters.add(finish);
+    res.once('close', clean);
   }
 
   function sweep(t) {
@@ -181,7 +229,8 @@ export function makeRelay({
           created: t, hostSeen: t, viewSeen: 0, viewer: null, canTap: false, seq: 0,
           frame: null, tap: null, lastTapAt: -Infinity, version: pairing[1],
           transport: null, hostSocket: null, viewSocket: null, hostReady: false, viewReady: false,
-          sent: [], outstanding: [], viewAck: 0 };
+          sent: [], outstanding: [], viewAck: 0, wsPending: null,
+          frameWaiters: new Set(), pipelineSent: 0, captureSeq: 0 };
         sessions.set(s.id, s);
         invites.set(s.invite, s);
         return reply(res, 201, { id: s.id, token: s.host, invite: s.invite });
@@ -232,21 +281,30 @@ export function makeRelay({
         if (s.version === '4') {
           if (action === 'host' && isHost) {
             if (!isJpeg(data) || req.headers['content-type'] !== 'image/jpeg') throw new Reject(400);
+            const capture = req.headers['x-capture-seq'];
+            if (capture !== undefined && !/^[1-9]\d{0,8}$/.test(capture)) throw new Reject(400);
+            s.hostSeen = t;
+            if (capture !== undefined) {
+              if (Number(capture) <= s.captureSeq) return reply(res, 204);
+              s.captureSeq = Number(capture);
+            }
             const number = Buffer.alloc(4);
             number.writeUInt32BE(++s.seq);
             s.frame = Buffer.concat([number, data]);
-            s.hostSeen = t;
             s.frameWait?.();
+            // One new frame satisfies one parallel pull; the other pulls wait for later frames.
+            for (const finish of s.frameWaiters) if (finish()) break;
             return reply(res, 204);
           }
           if (action === 'view' && isViewer) {
             s.viewSeen = t;
-            const deliver = () => {
-              recordFrame(s, s.seq);
-              reply(res, 200, s.frame, { 'Content-Type': 'application/octet-stream' });
-            };
-            if (!s.frame || req.headers['x-last-frame'] === String(s.seq)) return hold(s, 'frameWait', res, deliver);
-            return deliver();
+            const previous = req.headers['x-last-frame'];
+            if (req.headers['x-frame-pipeline'] === '1') {
+              if (previous !== undefined && !/^\d{1,10}$/.test(previous)) throw new Reject(400);
+              return waitForFrame(s, res, Number(previous ?? 0));
+            }
+            if (!s.frame || previous === String(s.seq)) return hold(s, 'frameWait', res, () => deliverFrame(s, res));
+            return deliverFrame(s, res);
           }
           if (action === 'input' && isHost) {
             if (!s.canTap) throw new Reject(409);
@@ -395,13 +453,9 @@ export function makeRelay({
           if (seq !== s.seq + 1) return invalid();
           s.seq = seq;
           s.hostSeen = t;
-          send(ws, { type: 'ack', seq });
-          const viewer = s.viewSocket;
-          if (viewer?.readyState !== WebSocket.OPEN || s.outstanding.length >= STREAM_WINDOW ||
-              viewer.bufferedAmount > MAX_FRAME) return;
-          recordFrame(s, seq);
-          s.outstanding.push(seq);
-          viewer.send(data, { binary: true });
+          const forwarded = forward(s, data);
+          if (s.version === '4') s.wsPending = forwarded ? null : data;
+          send(ws, { type: 'ack', seq, ...(!forwarded && s.version === '4' ? { congested: true } : {}) });
           return;
         }
 
@@ -421,6 +475,7 @@ export function makeRelay({
           s.viewSeen = t;
           s.viewAck = m.seq;
           s.outstanding = s.outstanding.filter((seq) => seq > m.seq);
+          if (s.wsPending && forward(s, s.wsPending)) s.wsPending = null;
         } else if (!host && (m.type === 'tap' || m.type === 'swipe')) {
           const command = gesture(m);
           if (s.transport !== 'ws' || !s.canTap || !command || !s.sent.includes(m.frame) || m.frame > s.viewAck ||

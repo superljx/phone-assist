@@ -17,7 +17,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -27,6 +26,7 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 
 final class Relay {
+    static final int FRAME_PIPELINE = 6;
     static final int MAX_FRAME = 768 * 1024;
     static final String LOG = "PhoneAssist";
     static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{32}");
@@ -66,13 +66,13 @@ final class Relay {
                     "application/json", 0, 2_048).require(200).json();
         }
 
-        void publish(byte[] jpeg) throws IOException {
-            relay.post(path("host"), token, jpeg, "image/jpeg", 0, 0).require(204);
+        void publish(byte[] jpeg, int sequence) throws IOException {
+            relay.post(path("host"), token, jpeg, "image/jpeg", 0, 0, sequence, false).require(204);
         }
 
-        byte[] receive(int previous) throws IOException {
-            return relay.post(path("view"), token, EMPTY,
-                    null, previous, MAX_FRAME + 4).require(200, 204).data();
+        byte[] receive(int previous, boolean parallel) throws IOException {
+            return relay.post(path("view"), token, EMPTY, null, previous,
+                    MAX_FRAME + 4, 0, parallel).require(200, 204).data();
         }
 
         JSONObject input() throws IOException, JSONException {
@@ -127,10 +127,17 @@ final class Relay {
 
     private Response post(String path, String token, byte[] request, String contentType,
                           int previous, int responseLimit) throws IOException {
+        return post(path, token, request, contentType, previous, responseLimit, 0, false);
+    }
+
+    private Response post(String path, String token, byte[] request, String contentType, int previous,
+                          int responseLimit, int captureSeq, boolean parallel) throws IOException {
         Request.Builder post = new Request.Builder().url(origin + path)
                 .post(RequestBody.create(request, contentType == null ? null : MediaType.get(contentType)));
         if (token != null) post.header("Authorization", "Bearer " + token);
         if (previous > 0) post.header("X-Last-Frame", Integer.toString(previous));
+        if (captureSeq > 0) post.header("X-Capture-Seq", Integer.toString(captureSeq));
+        if (parallel) post.header("X-Frame-Pipeline", "1");
         try (okhttp3.Response response = HTTP.newCall(post.build()).execute()) {
             int status = response.code();
             if ((path.endsWith("/host") || path.endsWith("/view")) && status >= 200 && status < 300 &&
@@ -139,16 +146,27 @@ final class Relay {
             }
             byte[] bytes = EMPTY;
             if ((status == 200 || status == 201) && response.body() != null) {
-                try (InputStream in = response.body().byteStream();
-                     ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
-                    byte[] chunk = new byte[8_192];
-                    for (int count; (count = in.read(chunk)) != -1; ) {
-                        if (buffer.size() + count > responseLimit) {
-                            throw new IOException("中继回复过大");
+                long length = response.body().contentLength();
+                if (length > responseLimit) throw new IOException("中继回复过大");
+                if (length >= 0) {
+                    bytes = new byte[(int) length];
+                    try (InputStream in = response.body().byteStream()) {
+                        for (int pos = 0; pos < bytes.length; ) {
+                            int count = in.read(bytes, pos, bytes.length - pos);
+                            if (count < 0) throw new IOException("中继回复不完整");
+                            pos += count;
                         }
-                        buffer.write(chunk, 0, count);
                     }
-                    bytes = buffer.toByteArray();
+                } else {
+                    try (InputStream in = response.body().byteStream();
+                         ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                        byte[] chunk = new byte[8_192];
+                        for (int count; (count = in.read(chunk)) != -1; ) {
+                            if (buffer.size() + count > responseLimit) throw new IOException("中继回复过大");
+                            buffer.write(chunk, 0, count);
+                        }
+                        bytes = buffer.toByteArray();
+                    }
                 }
             }
             return new Response(status, bytes);
@@ -191,39 +209,60 @@ final class Relay {
         @Override public void close() { executor.shutdownNow(); }
     }
 
-    // A slow upload or input request may retain just one newer item.
+    // Each worker handles one request; beyond that only the newest unsent item waits.
     static final class Latest<T> implements AutoCloseable {
-        private final ExecutorService executor = Executors.newSingleThreadExecutor();
-        private final AtomicReference<T> slot = new AtomicReference<>();
-        private final AtomicBoolean running = new AtomicBoolean();
+        private final ExecutorService executor;
+        private final int limit;
         private final Consumer<T> send;
+        private T slot;
+        private int active;
 
-        Latest(Consumer<T> send) { this.send = send; }
+        Latest(Consumer<T> send) { this(1, send); }
 
-        void offer(T value) {
-            if (executor.isShutdown()) return;
-            slot.set(value);
-            schedule();
+        Latest(int limit, Consumer<T> send) {
+            this.limit = limit;
+            this.send = send;
+            executor = Executors.newFixedThreadPool(limit);
         }
 
-        private void schedule() {
-            if (executor.isShutdown() || !running.compareAndSet(false, true)) return;
-            try { executor.execute(this::drain); }
-            catch (RejectedExecutionException ignored) { /* session ended */ }
+        synchronized boolean offer(T value) {
+            if (executor.isShutdown()) return false;
+            if (active < limit) {
+                active++;
+                executor.execute(() -> drain(value));
+                return false;
+            }
+            boolean dropped = slot != null;
+            slot = value;
+            return dropped;
         }
 
-        private void drain() {
+        private void drain(T first) {
+            T value = first;
             try {
-                for (T value; !executor.isShutdown() && (value = slot.getAndSet(null)) != null; ) send.accept(value);
+                while (!executor.isShutdown()) {
+                    send.accept(value);
+                    synchronized (this) {
+                        value = slot;
+                        slot = null;
+                        if (value == null) return;
+                    }
+                }
             } finally {
-                running.set(false);
-                if (slot.get() != null) schedule();
+                synchronized (this) {
+                    active--;
+                    if (slot != null && !executor.isShutdown()) {
+                        T waiting = slot;
+                        slot = null;
+                        offer(waiting);
+                    }
+                }
             }
         }
 
-        @Override public void close() {
+        @Override public synchronized void close() {
             executor.shutdownNow();
-            slot.set(null);
+            slot = null;
         }
     }
 }

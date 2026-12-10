@@ -29,10 +29,14 @@ final class HostSession {
     final Relay.Grant grant;
     private final Relay.Poll poll;
     private Relay.Poll input;
-    private final Relay.Latest<byte[]> upload;
+    private record Upload(int seq, byte[] data) { }
+    private volatile Relay.Latest<Upload> upload;
     private final Stream.Probe stream;
     private final AtomicInteger acknowledged = new AtomicInteger();
-    private long uploadAfter; // upload worker only
+    private final AtomicInteger pressure = new AtomicInteger();
+    private volatile long uploadAfter;
+    private int httpLanes = 1;
+    private int window = Stream.WINDOW;
     private int sent; // image thread only
     private volatile boolean approved;
     private volatile String transport = "";
@@ -44,7 +48,6 @@ final class HostSession {
     HostSession(Relay.Grant grant) {
         this.grant = grant;
         active = this;
-        upload = new Relay.Latest<>(this::publish);
         stream = new Stream.Probe(grant, "host", () -> "ws".equals(transport),
                 () -> end("画面连接已断开，共享已结束"), new WebSocketListener() {
             @Override public void onMessage(WebSocket ws, String text) {
@@ -74,10 +77,13 @@ final class HostSession {
         };
     }
 
-    private void publish(byte[] jpeg) {
+    private void publish(Upload frame) {
         if (ended || SystemClock.elapsedRealtime() < uploadAfter) return;
-        try { grant.publish(jpeg); }
-        catch (IOException ignored) { uploadAfter = SystemClock.elapsedRealtime() + 250; }
+        try { grant.publish(frame.data(), frame.seq()); }
+        catch (IOException ignored) {
+            uploadAfter = SystemClock.elapsedRealtime() + 250;
+            pressure.incrementAndGet();
+        }
     }
 
     private int fetchInput() throws IOException, JSONException {
@@ -113,6 +119,9 @@ final class HostSession {
             String mode = state.optString("transport");
             if (!"http".equals(mode) && !"ws".equals(mode)) return;
             phase = Phase.SHARING;
+            window = Math.max(Stream.WINDOW, Math.min(16, state.optInt("streamWindow", Stream.WINDOW)));
+            httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
+            if ("http".equals(mode)) upload = new Relay.Latest<>(httpLanes, this::publish);
             transport = mode;
             stream.selected(mode);
             if (usesHttp() && canTap) input = new Relay.Poll(this::fetchInput, this::end);
@@ -133,20 +142,25 @@ final class HostSession {
         }
     }
 
+    boolean streaming() { return !ended && !transport.isEmpty(); }
+    int takePressure() { return pressure.getAndSet(0); }
+    int maxFps() { return usesHttp() && httpLanes == 1 ? 30 : Stream.MAX_FPS; }
+
     boolean canEncode() {
         if (ended) return false;
-        if (usesHttp()) return true;
+        if (usesHttp()) return SystemClock.elapsedRealtime() >= uploadAfter;
         WebSocket ws = stream.socket();
-        return "ws".equals(transport) && ws != null && sent - acknowledged.get() < Stream.WINDOW
+        return "ws".equals(transport) && ws != null && sent - acknowledged.get() < window
                 && ws.queueSize() < Relay.MAX_FRAME / 2;
     }
 
     boolean usesHttp() { return "http".equals(transport); }
+    boolean usesParallelHttp() { return usesHttp() && httpLanes > 1; }
 
     void frame(byte[] jpeg) {
         if (!canEncode() || jpeg.length > Relay.MAX_FRAME) return;
         if (usesHttp()) {
-            upload.offer(jpeg);
+            if (upload.offer(new Upload(httpLanes > 1 ? ++sent : 0, jpeg))) pressure.incrementAndGet();
             return;
         }
         WebSocket ws = stream.socket();
@@ -163,7 +177,7 @@ final class HostSession {
         notice = reason;
         if (capture != null) capture.endCapture();
         poll.close();
-        upload.close();
+        if (upload != null) upload.close();
         if (input != null) input.close();
         stream.stop();
         changed();

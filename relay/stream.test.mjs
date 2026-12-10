@@ -14,7 +14,7 @@ async function until(ready, message) {
   }
 }
 
-async function fixture(t, { blocked = false, now } = {}) {
+async function fixture(t, { blocked = false, frameRtt = 0, now } = {}) {
   const relay = makeRelay({ now });
   const connections = [];
   relay.listen(0, '127.0.0.1');
@@ -22,9 +22,14 @@ async function fixture(t, { blocked = false, now } = {}) {
   const origin = relay.address().port;
   let proxy;
   if (blocked) {
-    proxy = createServer((req, res) => {
+    proxy = createServer(async (req, res) => {
+      const latency = /\/(host|view)$/.test(req.url) ? frameRtt / 2 : 0;
+      if (latency) await delay(latency);
+      if (res.destroyed) return;
       const upstream = request(`http://127.0.0.1:${origin}${req.url}`,
-        { method: req.method, headers: req.headers }, (reply) => {
+        { method: req.method, headers: req.headers }, async (reply) => {
+          if (latency) await delay(latency);
+          if (res.destroyed) { reply.resume(); return; }
           res.writeHead(reply.statusCode, reply.headers);
           reply.pipe(res);
         });
@@ -110,16 +115,16 @@ async function fixture(t, { blocked = false, now } = {}) {
 const swipe = { type: 'swipe', x: 0.2, y: 0.8, endX: 0.25, endY: 0.2, durationMs: 350, frame: 1 };
 const tap = { type: 'tap', x: 0.4, y: 0.1, frame: 1 };
 
-test('WebSocket 中继连续转发 25 fps 量级的画面', { timeout: 10_000 }, async (t) => {
+test('WebSocket 中继持续转发 60 fps 量级的画面', { timeout: 10_000 }, async (t) => {
   const { session } = await fixture(t);
   const s = await session();
   const origin = performance.now();
-  for (let seq = 1; seq <= 76; seq++) {
+  for (let seq = 1; seq <= 181; seq++) {
     s.publish(seq, 50 * 1024);
-    if (seq < 76) await delay(Math.max(0, origin + seq * 40 - performance.now()));
+    if (seq < 181) await delay(Math.max(0, origin + seq * 1000 / 60 - performance.now()));
   }
-  await until(() => s.frames.length === 76, 'relay dropped frames without congestion');
-  assert.ok(s.fps() >= 20, `received ${s.fps()} fps`);
+  await until(() => s.frames.length === 181, 'relay dropped frames without congestion');
+  assert.ok(s.fps() >= 55, `received ${s.fps()} fps`);
   t.diagnostic(`received ${s.fps().toFixed(2)} fps with 50 KiB packets`);
 });
 
@@ -128,15 +133,12 @@ test('慢观看端只占用有界窗口，恢复后跳到最新画面', async (t
   const s = await session({ ack: false });
   for (let seq = 1; seq <= 20; seq++) s.publish(seq);
   await s.assertAck(20);
-  await until(() => s.frames.length >= 10, 'receiver did not fill its window');
-  assert.deepEqual(s.frames, Array.from({ length: 10 }, (_, index) => index + 1));
-  s.send(s.v, { type: 'ack', seq: 10 });
-  // A subsequent viewer message on the same socket proves the relay processed the ack.
-  s.send(s.v, { ...tap, frame: 10 });
-  await until(() => s.messages.some((m) => m.type === 'tap'), 'viewer ack was not processed');
-  s.publish(21);
-  await until(() => s.frames.includes(21), 'the newest frame did not arrive');
-  assert.deepEqual(s.frames.slice(10), [21]);
+  await until(() => s.frames.length >= 16, 'receiver did not fill its window');
+  assert.deepEqual(s.frames, Array.from({ length: 16 }, (_, index) => index + 1));
+  assert.ok(s.messages.some((m) => m.type === 'ack' && m.seq === 20 && m.congested));
+  s.send(s.v, { type: 'ack', seq: 16 });
+  await until(() => s.frames.includes(20), 'the last frame should arrive even if the host goes idle');
+  assert.deepEqual(s.frames.slice(16), [20]);
 });
 
 test('观看模式拒绝两种手势；授权后只转发合法单击和滑动；停止后旧票据不可重连', async (t) => {
@@ -337,4 +339,98 @@ test('等待握手时点停止，迟到的视频连接和操控都不能恢复�
   refused.resume();
   assert.equal(refused.statusCode, 404);
   assert.equal((await v('gesture', swipe)).status, 404);
+});
+
+
+test('HTTPS 并行拉帧不重复发送同一帧，晚到上传不会回退，关闭时结束所有等待', async (t) => {
+  let time = 0;
+  const { post } = await fixture(t, { now: () => time });
+  const { h, v } = await v4Pair(post);
+  const start = await (await h('start', { canControl: false })).json();
+  assert.equal(start.framePipeline, 6);
+  time = 2_000;
+  assert.equal((await (await v('status')).json()).transport, 'http');
+  const packet = (value) => Buffer.from([0xff, 0xd8, value, 0xff, 0xd9]);
+  const upload = (seq) => h('host', packet(seq), { 'X-Capture-Seq': String(seq) });
+  const views = [];
+  const pending = Array.from({ length: start.framePipeline }, () => v('view', null, { 'X-Frame-Pipeline': '1' })
+    .then(async (res) => {
+      if (res.ok && res.status === 200) views.push(Buffer.from(await res.arrayBuffer()));
+      return res.status;
+    }));
+  await delay(40);
+  assert.equal((await upload(2)).status, 204);
+  await until(() => views.length === 1, 'first parallel pull did not receive a frame');
+  assert.equal((await upload(1)).status, 204);
+  assert.equal((await upload(3)).status, 204);
+  await until(() => views.length === 2, 'second parallel pull did not receive a frame');
+  assert.deepEqual(views.map((frame) => frame.readUInt32BE(0)), [1, 2]);
+  assert.deepEqual(views.map((frame) => frame[6]), [2, 3]);
+  assert.equal((await h('close')).status, 204);
+  assert.deepEqual((await Promise.all(pending)).sort(), [200, 200, 404, 404, 404, 404]);
+  assert.equal((await upload(4)).status, 404);
+  assert.equal((await v('view', null, { 'X-Frame-Pipeline': '1' })).status, 404);
+});
+
+test('模拟 HTTPS 画面请求有 80 ms 往返延迟时，并行流水线实际收到更多新帧', { timeout: 18_000 }, async (t) => {
+  let time = 0;
+  const { post } = await fixture(t, { blocked: true, frameRtt: 80, now: () => time });
+  async function measure(lanes) {
+    const { h, v } = await v4Pair(post);
+    await h('start', { canControl: false });
+    time += 2_000;
+    const mode = await (await v('status')).json();
+    assert.equal(mode.transport, 'http');
+    const bytes = Buffer.alloc(24 * 1024);
+    bytes.writeUInt16BE(0xffd8, 0);
+    bytes.writeUInt16BE(0xffd9, bytes.length - 2);
+    let last = 0, delivered = 0, active = 0, pending = 0, stopped = false;
+    const errors = [];
+    const origin = performance.now();
+    const warmup = 250, measured = 2_000;
+    const pulls = Array.from({ length: lanes }, async () => {
+      while (!stopped) {
+        const res = await v('view', null, { 'X-Last-Frame': String(last),
+          ...(lanes > 1 ? { 'X-Frame-Pipeline': '1' } : {}) });
+        if (stopped) { await res.arrayBuffer(); break; }
+        assert.ok(res.status === 200 || res.status === 204, `view returned ${res.status}`);
+        if (res.status !== 200) continue;
+        const seq = Buffer.from(await res.arrayBuffer()).readUInt32BE(0);
+        const elapsed = performance.now() - origin;
+        if (seq > last && elapsed >= warmup && elapsed < warmup + measured) delivered++;
+        last = Math.max(last, seq);
+      }
+    });
+    const pullsDone = Promise.all(pulls).catch((err) => errors.push(err));
+    function send(seq) {
+      active++;
+      h('host', bytes, lanes > 1 ? { 'X-Capture-Seq': String(seq) } : {})
+        .then((res) => assert.ok(res.status === 204 || (stopped && res.status === 404), `upload returned ${res.status}`))
+        .catch((err) => errors.push(err))
+        .finally(() => {
+          active--;
+          if (!stopped && pending) {
+            const next = pending;
+            pending = 0;
+            send(next);
+          }
+        });
+    }
+    for (let seq = 1; performance.now() - origin < warmup + measured; seq++) {
+      if (active < lanes) send(seq);
+      else pending = seq;
+      await delay(Math.max(0, origin + seq * 1000 / 60 - performance.now()));
+    }
+    stopped = true;
+    await h('close');
+    await pullsDone;
+    await until(() => active === 0, 'finished uploads did not drain');
+    assert.deepEqual(errors, []);
+    return delivered * 1000 / measured;
+  }
+  const serial = await measure(1);
+  const four = await measure(4);
+  const parallel = await measure(6);
+  t.diagnostic(`80 ms extra RTT, 24 KiB/frame: serial ${serial.toFixed(1)} fps, 4 lanes ${four.toFixed(1)} fps, 6 lanes ${parallel.toFixed(1)} fps`);
+  assert.ok(parallel >= 25 && parallel >= serial * 1.75, `serial ${serial}, pipelined ${parallel} fps`);
 });

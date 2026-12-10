@@ -13,6 +13,7 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
@@ -28,9 +29,11 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Display;
 
 import java.io.ByteArrayOutputStream;
+import java.util.Locale;
 
 public final class CaptureService extends Service {
     static final String CHANNEL = "active-sharing";
@@ -49,10 +52,17 @@ public final class CaptureService extends Service {
     private Point size;
     private int rotation;
     private volatile boolean geometryConfirmed;
-    private long nextFrame;
-    private Bitmap padded, crop;
-    private Canvas cropCanvas;
-    private Rect imageRect;
+    private long nextFrame, sampleStart, encodeTime, bytes;
+    private int profile, encoded, blocked, goodSamples;
+    private boolean retryScheduled;
+    private Runnable captureFrame;
+    private volatile boolean stopping;
+    private Bitmap padded, output;
+    private Canvas outputCanvas;
+    private final Rect imageRect = new Rect(), outputRect = new Rect();
+    private final Paint downscale = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private static final int[] EDGES = {Stream.LONG_EDGE, 720, 600, 480, 360};
+    private static final int[] QUALITIES = {55, 43, 45, 43, 42};
     private java.nio.ByteBuffer rowBuffer;
     private final ByteArrayOutputStream jpeg = new ByteArrayOutputStream(64 * 1024);
     private boolean displayListening;
@@ -134,7 +144,13 @@ public final class CaptureService extends Service {
             int width = Math.max(1, (int) Math.round(size.x * scale));
             int height = Math.max(1, (int) Math.round(size.y * scale));
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
-            reader.setOnImageAvailableListener(source -> encode(source, session), imageHandler);
+            captureFrame = () -> {
+                retryScheduled = false;
+                encode(reader, session);
+            };
+            reader.setOnImageAvailableListener(source -> {
+                if (!retryScheduled) encode(source, session);
+            }, imageHandler);
             projection.registerCallback(projectionEvents, HostSession.MAIN);
             virtual = projection.createVirtualDisplay("PhoneAssist", width, height,
                     Math.max(1, (int) Math.round(getResources().getDisplayMetrics().densityDpi * scale)),
@@ -173,11 +189,34 @@ public final class CaptureService extends Service {
                 .addAction(new Notification.Action.Builder(null, "结束共享", stop).build()).build();
     }
 
+    private void retryFrame(long delay) {
+        retryScheduled = true;
+        imageHandler.postDelayed(captureFrame, delay);
+    }
+
     private void encode(ImageReader source, HostSession session) {
+        if (stopping) return;
+        if (!geometryConfirmed || !session.streaming()) {
+            retryFrame(20);
+            return;
+        }
+        long now = SystemClock.elapsedRealtimeNanos();
+        long interval = 1_000_000_000L / session.maxFps();
+        sample(session, now, interval);
+        // Keep the last queued image until its turn, even if the screen stops changing.
+        long untilDue = nextFrame - now;
+        if (untilDue > 1_000_000L) {
+            retryFrame(Math.max(1, untilDue / 1_000_000L));
+            return;
+        }
+        if (!session.canEncode()) {
+            blocked++;
+            retryFrame(16);
+            return;
+        }
         try (Image image = source.acquireLatestImage()) {
-            long now = SystemClock.elapsedRealtime();
-            if (image == null || !geometryConfirmed || now < nextFrame || !session.canEncode()) return;
-            nextFrame = now - nextFrame >= 40 ? now + 40 : nextFrame + 40;
+            if (image == null) return;
+            nextFrame = nextFrame + interval > now ? nextFrame + interval : now + interval;
             Image.Plane plane = image.getPlanes()[0];
             int width = image.getWidth(), height = image.getHeight();
             int paddedWidth = plane.getRowStride() / plane.getPixelStride();
@@ -198,21 +237,52 @@ public final class CaptureService extends Service {
             }
             padded.copyPixelsFromBuffer(pixels);
             Bitmap content = padded;
-            if (paddedWidth != width) {
-                if (crop == null || crop.getWidth() != width || crop.getHeight() != height) {
-                    if (crop != null) crop.recycle();
-                    crop = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                    cropCanvas = new Canvas(crop);
-                    imageRect = new Rect(0, 0, width, height);
+            float scale = Math.min(1f, (float) EDGES[profile] / Math.max(width, height));
+            if (paddedWidth != width || scale < 1f) {
+                int w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+                if (output == null || output.getWidth() != w || output.getHeight() != h) {
+                    if (output != null) output.recycle();
+                    output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    outputCanvas = new Canvas(output);
+                    outputRect.set(0, 0, w, h);
                 }
-                cropCanvas.drawBitmap(padded, imageRect, imageRect, null);
-                content = crop;
+                imageRect.set(0, 0, width, height);
+                outputCanvas.drawBitmap(padded, imageRect, outputRect, downscale);
+                content = output;
             }
             jpeg.reset();
-            if (content.compress(Bitmap.CompressFormat.JPEG, 55, jpeg) && geometryConfirmed) {
+            if (content.compress(Bitmap.CompressFormat.JPEG, QUALITIES[profile], jpeg) && geometryConfirmed) {
+                encoded++;
+                bytes += jpeg.size();
                 session.frame(jpeg.toByteArray());
             }
+            encodeTime += SystemClock.elapsedRealtimeNanos() - now;
         } catch (RuntimeException ignored) { /* image discarded if the system tears down the display */ }
+    }
+
+    private void sample(HostSession session, long now, long interval) {
+        if (sampleStart == 0) sampleStart = now;
+        long elapsed = now - sampleStart;
+        if (elapsed < 1_000_000_000L) return;
+        int drops = session.takePressure();
+        double average = encoded == 0 ? 0 : (double) encodeTime / encoded;
+        Log.d(Relay.LOG, String.format(Locale.ROOT,
+                "capture mode=%s cap=%d encode_fps=%.1f encode_ms=%.1f frame_kib=%.1f edge=%d quality=%d blocked=%d dropped=%d",
+                session.usesHttp() ? "http" : "ws", session.maxFps(), encoded * 1e9 / elapsed,
+                average / 1e6, encoded == 0 ? 0d : bytes / (encoded * 1024d),
+                EDGES[profile], QUALITIES[profile], blocked, drops));
+        if (blocked + drops >= Math.max(3, encoded / 6) || average > interval * .75) {
+            profile = Math.min(profile + 1, EDGES.length - 1);
+            goodSamples = 0;
+        } else if (blocked == 0 && drops == 0 && encoded >= 15 && average < interval * .55) {
+            if (++goodSamples >= 5) {
+                profile = Math.max(profile - 1, 0);
+                goodSamples = 0;
+            }
+        } else goodSamples = 0;
+        sampleStart = now;
+        encoded = blocked = 0;
+        bytes = encodeTime = 0;
     }
 
     private boolean currentGeometry() {
@@ -242,6 +312,7 @@ public final class CaptureService extends Service {
     private static float pixel(double position, int size) { return (float) Math.min(position * size, size - 1); }
 
     void endCapture() {
+        stopping = true;
         geometryConfirmed = false;
         stopSelf();
     }
@@ -253,6 +324,7 @@ public final class CaptureService extends Service {
     }
 
     @Override public void onDestroy() {
+        stopping = true;
         stop("录屏服务已结束");
         if (screenOffListening) unregisterReceiver(screenOff);
         if (displayListening) {
@@ -265,10 +337,11 @@ public final class CaptureService extends Service {
         }
         if (reader != null) {
             reader.setOnImageAvailableListener(null, null);
+            imageHandler.removeCallbacksAndMessages(null);
             imageHandler.post(() -> {
                 reader.close();
                 if (padded != null) padded.recycle();
-                if (crop != null) crop.recycle();
+                if (output != null) output.recycle();
             });
         }
         if (imaging != null) imaging.quitSafely();

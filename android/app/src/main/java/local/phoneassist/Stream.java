@@ -17,6 +17,7 @@ import okio.ByteString;
 
 final class Stream {
     static final int LONG_EDGE = 720;
+    static final int MAX_FPS = 60;
     static final int WINDOW = 10;
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
             .followRedirects(false).retryOnConnectionFailure(false)
@@ -26,6 +27,11 @@ final class Stream {
     static int sequence(ByteString bytes) {
         return ((bytes.getByte(0) & 255) << 24) | ((bytes.getByte(1) & 255) << 16)
                 | ((bytes.getByte(2) & 255) << 8) | (bytes.getByte(3) & 255);
+    }
+
+    static int sequence(byte[] bytes) {
+        return ((bytes[0] & 255) << 24) | ((bytes[1] & 255) << 16)
+                | ((bytes[2] & 255) << 8) | (bytes[3] & 255);
     }
 
     // Lifecycle and retries are serialized on the main thread; payload callbacks stay off it.

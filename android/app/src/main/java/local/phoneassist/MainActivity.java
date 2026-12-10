@@ -49,6 +49,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.WebSocket;
@@ -317,7 +318,8 @@ public final class MainActivity extends Activity {
                 ui.heading(card, host.canTap ? "观看、点击和滑动" : "仅观看", 20, AssistUi.INK);
                 if (host.usesHttp()) {
                     ui.space(card, 5);
-                    ui.text(card, "当前使用 HTTPS 兼容模式，画面可能较慢。", 14, AssistUi.MUTED);
+                    ui.text(card, host.usesParallelHttp() ? "当前通过 HTTPS 并行传输画面。"
+                            : "当前使用 HTTPS 兼容模式，画面可能较慢。", 14, AssistUi.MUTED);
                 }
                 ui.space(body, 12);
                 ui.text(body, "也可以从系统通知随时结束共享。", 14, AssistUi.MUTED);
@@ -359,7 +361,8 @@ public final class MainActivity extends Activity {
         stage.setBackground(ui.surface(AssistUi.STAGE, 16, 0xff30463e));
         ui.pad(stage, 1, 1);
         root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
-        preview = new Preview();
+        preview = new Preview(viewer);
+        viewer.target = preview;
         stage.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         viewerEmpty = ui.text("等待画面\n对方开始共享后，画面会显示在这里。", 15, 0xffc9ded0);
         viewerEmpty.setGravity(Gravity.CENTER);
@@ -376,7 +379,7 @@ public final class MainActivity extends Activity {
         String state;
         if (hasFrame) {
             state = (current.canControl ? "可点击和滑动" : "仅观看") +
-                    ("http".equals(current.transport) ? " · HTTPS 兼容" : "");
+                    ("http".equals(current.transport) ? current.httpLanes > 1 ? " · HTTPS 并行" : " · HTTPS 兼容" : "");
         } else if (!current.transport.isEmpty()) {
             state = "已连接，等待首帧";
         } else {
@@ -497,6 +500,7 @@ public final class MainActivity extends Activity {
     }
 
     private record Frame(int seq, Bitmap bitmap) { }
+    private record EncodedFrame(int seq, byte[] bytes) { }
     private record QueuedGesture(String json, long created) { }
 
     private final class Viewer {
@@ -505,16 +509,19 @@ public final class MainActivity extends Activity {
         private final Relay.Poll poll;
         private final Relay.Latest<QueuedGesture> gestures;
         private final ExecutorService worker = Executors.newSingleThreadExecutor();
-        private final AtomicReference<ByteString> pending = new AtomicReference<>();
+        private final AtomicReference<EncodedFrame> pending = new AtomicReference<>();
+        private final AtomicInteger receivedCount = new AtomicInteger(), decodedCount = new AtomicInteger();
+        private volatile Preview target;
+        private Relay.Poll[] framePolls;
         private final AtomicReference<Frame> decoded = new AtomicReference<>();
         private final AtomicBoolean decoding = new AtomicBoolean();
-        private final AtomicBoolean publishing = new AtomicBoolean();
         private final Runnable meter = this::report;
         private volatile boolean closed;
         private volatile String transport = "";
         private boolean canControl;
         private boolean negotiating;
-        private int lastReceived; // HTTP poll thread only
+        private volatile int lastReceived;
+        private int httpLanes = 1;
         private final long joinedAt = SystemClock.elapsedRealtime();
         private long lastReport = joinedAt, selectedAt;
 
@@ -535,7 +542,7 @@ public final class MainActivity extends Activity {
                     int seq = Stream.sequence(bytes);
                     if (seq <= 0) return;
                     ws.send("{\"type\":\"ack\",\"seq\":" + seq + "}");
-                    queueFrame(bytes);
+                    queueFrame(seq, bytes.toByteArray());
                 }
             });
             stream.start();
@@ -543,19 +550,15 @@ public final class MainActivity extends Activity {
             HostSession.MAIN.postDelayed(meter, 1_000);
         }
 
+        private int pull() throws IOException {
+            if (closed) return 2_000;
+            byte[] data = grant.receive(lastReceived, httpLanes > 1);
+            if (data.length >= 8) queueFrame(Stream.sequence(data), data);
+            return 0; // server waits for the next frame
+        }
+
         private int poll() throws IOException, JSONException {
-            if ("http".equals(transport)) {
-                byte[] data = grant.receive(lastReceived);
-                if (data.length >= 8) {
-                    ByteString packet = ByteString.of(data);
-                    int sequence = Stream.sequence(packet);
-                    if (sequence > lastReceived) {
-                        lastReceived = sequence;
-                        queueFrame(packet);
-                    }
-                }
-                return 0; // server waits for the next frame
-            }
+            if ("http".equals(transport)) return httpLanes > 1 ? 2_000 : pull();
             JSONObject state = grant.state();
             HostSession.MAIN.post(() -> handleState(state));
             return switch (state.optString("state")) {
@@ -576,7 +579,12 @@ public final class MainActivity extends Activity {
             if (!"sharing".equals(remote) || (!"http".equals(mode) && !"ws".equals(mode))) return;
             canControl = state.optBoolean("canControl");
             selectedAt = SystemClock.elapsedRealtime();
+            httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
             transport = mode;
+            if ("http".equals(mode) && httpLanes > 1) {
+                framePolls = new Relay.Poll[httpLanes];
+                for (int i = 0; i < httpLanes; i++) framePolls[i] = new Relay.Poll(this::pull, this::end);
+            }
             stream.selected(mode);
             updateViewer(this);
         }
@@ -593,9 +601,11 @@ public final class MainActivity extends Activity {
                     " selected_to_render_ms=" + (selectedAt == 0 ? "-" : now - selectedAt));
         }
 
-        private void queueFrame(ByteString bytes) {
-            if (closed) return;
-            pending.set(bytes);
+        private synchronized void queueFrame(int seq, byte[] bytes) {
+            if (closed || seq <= lastReceived) return;
+            lastReceived = seq;
+            receivedCount.incrementAndGet();
+            pending.set(new EncodedFrame(seq, bytes));
             scheduleDecode();
         }
 
@@ -611,17 +621,20 @@ public final class MainActivity extends Activity {
             var options = new BitmapFactory.Options();
             options.inPreferredConfig = Bitmap.Config.RGB_565;
             try {
-                for (ByteString packet; !closed && (packet = pending.getAndSet(null)) != null; ) {
-                    byte[] data = packet.toByteArray();
+                for (EncodedFrame packet; !closed && (packet = pending.getAndSet(null)) != null; ) {
+                    byte[] data = packet.bytes();
                     BitmapFactory.decodeByteArray(data, 4, data.length - 4, bounds);
                     if (bounds.outWidth < 1 || bounds.outHeight < 1 ||
                             bounds.outWidth > Stream.LONG_EDGE || bounds.outHeight > Stream.LONG_EDGE) continue;
                     Bitmap bitmap = BitmapFactory.decodeByteArray(data, 4, data.length - 4, options);
                     if (bitmap == null) continue;
                     if (closed) { bitmap.recycle(); return; }
-                    Frame discarded = decoded.getAndSet(new Frame(Stream.sequence(packet), bitmap));
+                    decodedCount.incrementAndGet();
+                    Frame discarded = decoded.getAndSet(new Frame(packet.seq(), bitmap));
                     if (discarded != null) discarded.bitmap().recycle();
-                    schedulePublish();
+                    Preview view = target;
+                    if (closed) clearDecoded();
+                    else if (view != null) view.postInvalidateOnAnimation();
                 }
             } finally {
                 decoding.set(false);
@@ -629,30 +642,23 @@ public final class MainActivity extends Activity {
             }
         }
 
-        private void schedulePublish() {
-            if (publishing.compareAndSet(false, true)) HostSession.MAIN.post(this::publish);
-        }
-
-        private void publish() {
-            Frame frame = decoded.getAndSet(null);
-            if (frame != null) {
-                if (!closed && viewer == this && preview != null) {
-                    preview.next = frame;
-                    preview.postInvalidateOnAnimation();
-                } else frame.bitmap().recycle();
-            }
-            publishing.set(false);
-            if (decoded.get() != null) schedulePublish();
+        private void clearDecoded() {
+            Frame unused = decoded.getAndSet(null);
+            if (unused != null) unused.bitmap().recycle();
         }
 
         private void report() {
             if (closed || viewer != this || preview == null) return;
             long now = SystemClock.elapsedRealtime();
-            double fps = preview.drawCount * 1_000.0 / Math.max(1, now - lastReport);
+            double rate = 1_000.0 / Math.max(1, now - lastReport);
+            double fps = preview.drawCount * rate;
+            double receivedFps = receivedCount.getAndSet(0) * rate;
+            double decodedFps = decodedCount.getAndSet(0) * rate;
             if (preview.drawn != 0) {
                 viewerMeter.setText(String.format(Locale.ROOT, "%.1f fps", fps));
                 viewerMeter.setVisibility(View.VISIBLE);
-                Log.d(Relay.LOG, String.format(Locale.ROOT, "render mode=%s fps=%.1f", transport, fps));
+                Log.d(Relay.LOG, String.format(Locale.ROOT, "render mode=%s fps=%.1f recv_fps=%.1f decode_fps=%.1f lanes=%d",
+                        transport, fps, receivedFps, decodedFps, "http".equals(transport) ? httpLanes : 1));
             }
             preview.drawCount = 0;
             lastReport = now;
@@ -673,16 +679,19 @@ public final class MainActivity extends Activity {
         }
 
         void end(String notice) {
-            if (closed) return;
-            closed = true;
+            synchronized (this) {
+                if (closed) return;
+                closed = true;
+                pending.set(null);
+            }
+            target = null;
+            if (framePolls != null) for (Relay.Poll lane : framePolls) lane.close();
             poll.close();
             gestures.close();
             stream.stop();
             HostSession.MAIN.removeCallbacks(meter);
             worker.shutdownNow();
-            pending.set(null);
-            Frame leftover = decoded.getAndSet(null);
-            if (leftover != null) leftover.bitmap().recycle();
+            clearDecoded();
             if (viewer == this) {
                 viewer = null;
                 preview = null;
@@ -696,19 +705,24 @@ public final class MainActivity extends Activity {
     private final class Preview extends View {
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final RectF rect = new RectF();
+        private final Viewer owner;
         private final int touchSlop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
         private Frame next;
         private int drawn, drawCount;
         private float downX, downY;
         private boolean armed;
 
-        Preview() {
+        Preview(Viewer owner) {
             super(MainActivity.this);
+            this.owner = owner;
             setContentDescription("对方手机画面");
         }
 
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            if (owner.closed) return;
+            Frame incoming = owner.decoded.getAndSet(null);
+            if (incoming != null) next = incoming;
             if (next == null) return;
             Bitmap image = next.bitmap();
             float scale = Math.min((float) getWidth() / image.getWidth(), (float) getHeight() / image.getHeight());
