@@ -377,7 +377,9 @@ public final class MainActivity extends Activity {
         if (viewer != current || preview == null || viewerStatus == null) return;
         boolean hasFrame = preview.drawn != 0;
         String state;
-        if (hasFrame) {
+        if (current.recovering) {
+            state = "画面连接波动，正在切换";
+        } else if (hasFrame) {
             state = (current.canControl ? "可点击和滑动" : "仅观看") +
                     ("http".equals(current.transport) ? current.httpLanes > 1 ? " · HTTPS 并行" : " · HTTPS 兼容" : "");
         } else if (!current.transport.isEmpty()) {
@@ -520,6 +522,7 @@ public final class MainActivity extends Activity {
         private volatile String transport = "";
         private boolean canControl;
         private boolean negotiating;
+        private boolean recovering;
         private volatile int lastReceived;
         private int httpLanes = 1;
         private final long joinedAt = SystemClock.elapsedRealtime();
@@ -529,7 +532,10 @@ public final class MainActivity extends Activity {
             this.grant = grant;
             gestures = new Relay.Latest<>(this::sendGesture);
             stream = new Stream.Probe(grant, "view", () -> "ws".equals(transport),
-                    () -> end("画面连接已断开，或对方已结束共享"), new WebSocketListener() {
+                    () -> {
+                        recovering = true;
+                        updateViewer(this);
+                    }, new WebSocketListener() {
                 @Override public void onMessage(WebSocket ws, String text) {
                     try {
                         JSONObject state = new JSONObject(text);
@@ -541,7 +547,10 @@ public final class MainActivity extends Activity {
                     if (closed || bytes.size() < 8 || bytes.size() > Relay.MAX_FRAME + 4) return;
                     int seq = Stream.sequence(bytes);
                     if (seq <= 0) return;
-                    ws.send("{\"type\":\"ack\",\"seq\":" + seq + "}");
+                    if (!ws.send("{\"type\":\"ack\",\"seq\":" + seq + "}")) {
+                        HostSession.MAIN.post(() -> stream.writeFailed(ws));
+                        return;
+                    }
                     queueFrame(seq, bytes.toByteArray());
                 }
             });
@@ -558,32 +567,33 @@ public final class MainActivity extends Activity {
         }
 
         private int poll() throws IOException, JSONException {
-            if ("http".equals(transport)) return httpLanes > 1 ? 2_000 : pull();
             JSONObject state = grant.state();
             HostSession.MAIN.post(() -> handleState(state));
             return switch (state.optString("state")) {
                 case "negotiating" -> 150;
-                case "sharing" -> "http".equals(state.optString("transport")) ? 0 : 2_000;
+                case "sharing" -> 2_000;
                 default -> 500;
             };
         }
 
         private void handleState(JSONObject state) {
-            if (closed || viewer != this || !transport.isEmpty()) return;
+            if (closed || viewer != this || "http".equals(transport)) return;
             String remote = state.optString("state");
             if ("negotiating".equals(remote)) {
                 negotiating = true;
                 updateViewer(this);
             }
             String mode = state.optString("transport");
-            if (!"sharing".equals(remote) || (!"http".equals(mode) && !"ws".equals(mode))) return;
+            if (!"sharing".equals(remote) || (!"http".equals(mode) && !"ws".equals(mode)) ||
+                    mode.equals(transport)) return;
+            recovering = false;
             canControl = state.optBoolean("canControl");
             selectedAt = SystemClock.elapsedRealtime();
             httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
             transport = mode;
-            if ("http".equals(mode) && httpLanes > 1) {
+            if ("http".equals(mode)) {
                 framePolls = new Relay.Poll[httpLanes];
-                for (int i = 0; i < httpLanes; i++) framePolls[i] = new Relay.Poll(this::pull, this::end);
+                for (int i = 0; i < httpLanes; i++) framePolls[i] = new Relay.Poll(this::pull, this::end, false);
             }
             stream.selected(mode);
             updateViewer(this);
@@ -625,7 +635,7 @@ public final class MainActivity extends Activity {
                     byte[] data = packet.bytes();
                     BitmapFactory.decodeByteArray(data, 4, data.length - 4, bounds);
                     if (bounds.outWidth < 1 || bounds.outHeight < 1 ||
-                            bounds.outWidth > Stream.LONG_EDGE || bounds.outHeight > Stream.LONG_EDGE) continue;
+                            bounds.outWidth > FrameQuality.VIEW_EDGE || bounds.outHeight > FrameQuality.VIEW_EDGE) continue;
                     Bitmap bitmap = BitmapFactory.decodeByteArray(data, 4, data.length - 4, options);
                     if (bitmap == null) continue;
                     if (closed) { bitmap.recycle(); return; }
@@ -655,10 +665,14 @@ public final class MainActivity extends Activity {
             double receivedFps = receivedCount.getAndSet(0) * rate;
             double decodedFps = decodedCount.getAndSet(0) * rate;
             if (preview.drawn != 0) {
-                viewerMeter.setText(String.format(Locale.ROOT, "%.1f fps", fps));
+                Bitmap shown = preview.next.bitmap();
+                viewerMeter.setText(String.format(Locale.ROOT, "%.1f fps\n%d×%d",
+                        fps, shown.getWidth(), shown.getHeight()));
                 viewerMeter.setVisibility(View.VISIBLE);
-                Log.d(Relay.LOG, String.format(Locale.ROOT, "render mode=%s fps=%.1f recv_fps=%.1f decode_fps=%.1f lanes=%d",
-                        transport, fps, receivedFps, decodedFps, "http".equals(transport) ? httpLanes : 1));
+                Log.d(Relay.LOG, String.format(Locale.ROOT,
+                        "render mode=%s fps=%.1f recv_fps=%.1f decode_fps=%.1f lanes=%d image=%dx%d",
+                        transport, fps, receivedFps, decodedFps, "http".equals(transport) ? httpLanes : 1,
+                        shown.getWidth(), shown.getHeight()));
             }
             preview.drawCount = 0;
             lastReport = now;
@@ -666,7 +680,7 @@ public final class MainActivity extends Activity {
         }
 
         void gesture(boolean swipe, double x, double y, double endX, double endY, long ms, int seq) {
-            if (closed || !canControl) return;
+            if (closed || recovering || !canControl) return;
             try {
                 JSONObject command = new JSONObject().put("type", swipe ? "swipe" : "tap")
                         .put("x", x).put("y", y).put("frame", seq);
@@ -684,6 +698,7 @@ public final class MainActivity extends Activity {
                 closed = true;
                 pending.set(null);
             }
+            Log.i(Relay.LOG, "end role=view mode=" + transport + " reason=" + notice);
             target = null;
             if (framePolls != null) for (Relay.Poll lane : framePolls) lane.close();
             poll.close();

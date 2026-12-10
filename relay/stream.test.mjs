@@ -63,14 +63,15 @@ async function fixture(t, { blocked = false, frameRtt = 0, now } = {}) {
     ws.on('error', () => {});
     return ws;
   };
-  async function session({ control = true, ack = true, version = 4 } = {}) {
-    const host = await (await post(`/v${version}/create`)).json();
+  async function session({ control = true, ack = true, version = 4, recovery = false, viewRecovery = recovery } = {}) {
+    const recover = { 'X-Stream-Recovery': '1' };
+    const host = await (await post(`/v${version}/create`, null, null, recovery ? recover : {})).json();
     const h = dial('host', host, version);
     const messages = [];
     h.on('message', (buffer, binary) => { if (!binary) messages.push(JSON.parse(buffer)); });
     await once(h, 'open');
     assert.equal((await post('/v1/join', host.invite)).status, 404);
-    const view = await (await post(`/v${version}/join`, host.invite)).json();
+    const view = await (await post(`/v${version}/join`, host.invite, null, viewRecovery ? recover : {})).json();
     const v = dial('view', view, version);
     const frames = [], states = [];
     let firstReceived, lastReceived;
@@ -261,6 +262,24 @@ async function v4Pair(post) {
   return { host, view, h: withGrant(host), v: withGrant(view) };
 }
 
+test('JPEG 尺寸只在观看端配对声明支持时提高，被控端可经 WS 或 HTTPS 获知', async (t) => {
+  const { post, dial } = await fixture(t);
+  for (const [headers, edge] of [[{}, 720], [{ 'X-View-Jpeg-Edge': '2048' }, 720],
+    [{ 'X-View-Jpeg-Edge': '1280' }, 1280]]) {
+    const host = await (await post('/v4/create')).json();
+    const h = dial('host', host, 4);
+    const messages = [];
+    h.on('message', (data, binary) => { if (!binary) messages.push(JSON.parse(data)); });
+    await once(h, 'open');
+    assert.equal((await post('/v4/join', host.invite, null, headers)).status, 200);
+    await until(() => messages.some((m) => m.state === 'requested'), 'host did not see pairing');
+    assert.equal(messages.find((m) => m.state === 'requested').viewerJpegEdge, edge);
+    const status = await post(`/v4/${host.id}/status`, host.token, null, { 'X-View-Jpeg-Edge': '1280' });
+    assert.equal((await status.json()).viewerJpegEdge, edge);
+    assert.equal((await post(`/v4/${host.id}/close`, host.token)).status, 204);
+  }
+});
+
 test('批准后后到的 ready 仍可选中 WebSocket；等待期间不能发画面或手势', async (t) => {
   let time = 0;
   const { dial, post } = await fixture(t, { now: () => time });
@@ -433,4 +452,64 @@ test('模拟 HTTPS 画面请求有 80 ms 往返延迟时，并行流水线实际
   const parallel = await measure(6);
   t.diagnostic(`80 ms extra RTT, 24 KiB/frame: serial ${serial.toFixed(1)} fps, 4 lanes ${four.toFixed(1)} fps, 6 lanes ${parallel.toFixed(1)} fps`);
   assert.ok(parallel >= 25 && parallel >= serial * 1.75, `serial ${serial}, pipelined ${parallel} fps`);
+});
+
+
+test('新版共享限制慢端积压，WebSocket 意外丢失后经 HTTPS 恢复且保留原授权', async (t) => {
+  const { dial, post, session } = await fixture(t);
+  for (const [side, allowed] of [['h', false], ['v', true]]) {
+    const s = await session({ recovery: true, ack: false, control: allowed });
+    const withGrant = (g, action, data) => post(`/v4/${g.id}/${action}`, g.token, data);
+    assert.equal((await (await withGrant(s.host, 'status')).json()).streamWindow, 6);
+    for (let seq = 1; seq <= 10; seq++) s.publish(seq, 96 * 1024);
+    await s.assertAck(10);
+    assert.ok(s.messages.some((m) => m.seq === 10 && m.congested));
+    const lost = once(s[side === 'h' ? 'v' : 'h'], 'close');
+    s[side].terminate();
+    await lost;
+    const resumed = await (await withGrant(s.host, 'status')).json();
+    assert.equal(resumed.transport, 'http');
+    assert.equal(resumed.canControl, allowed);
+    assert.notEqual((await withGrant(s.view, 'gesture', tap)).status, 204, 'prior WS frame cannot authorize a gesture');
+    const reconnect = dial('host', s.host, 4);
+    const [, denial] = await once(reconnect, 'unexpected-response');
+    denial.resume(); reconnect.terminate();
+    assert.equal(denial.statusCode, 404);
+    const payload = Buffer.alloc(40 * 1024);
+    payload.writeUInt16BE(0xffd8);
+    payload.writeUInt16BE(0xffd9, payload.length - 2);
+    assert.equal((await withGrant(s.host, 'host', payload)).status, 204);
+    const frame = Buffer.from(await (await withGrant(s.view, 'view')).arrayBuffer());
+    assert.equal(frame.readUInt32BE(0), 11);
+    assert.deepEqual(frame.subarray(4), payload);
+    assert.equal((await withGrant(s.view, 'gesture', { ...tap, frame: 11 })).status, allowed ? 204 : 409);
+    assert.equal((await withGrant(s.host, 'close')).status, 204);
+    assert.equal((await withGrant(s.view, 'status')).status, 404);
+    assert.equal((await withGrant(s.view, 'gesture', { ...tap, frame: 11 })).status, 404);
+  }
+});
+
+test('主动关闭仍结束会话；混用旧客户端也不会自动切换', async (t) => {
+  const { post, session } = await fixture(t);
+  for (const clean of [true, false]) {
+    const s = await session({ recovery: true, viewRecovery: clean });
+    const closed = once(s.h, 'close');
+    if (clean) s.v.close(1000);
+    else s.v.terminate();
+    await closed;
+    assert.equal((await post(`/v4/${s.host.id}/status`, s.host.token)).status, 404);
+  }
+});
+
+test('新版共享允许短时心跳间隔，但不恢复已过期的授权', async (t) => {
+  let time = 0;
+  const { post, session } = await fixture(t, { now: () => time });
+  const s = await session({ recovery: true });
+  const status = (g) => post(`/v4/${g.id}/status`, g.token);
+  time = 8_900;
+  assert.equal((await status(s.host)).status, 200);
+  assert.equal((await status(s.view)).status, 200);
+  time += 16_001;
+  assert.equal((await status(s.host)).status, 404);
+  assert.equal((await status(s.view)).status, 404);
 });

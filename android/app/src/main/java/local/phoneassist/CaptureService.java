@@ -53,7 +53,8 @@ public final class CaptureService extends Service {
     private int rotation;
     private volatile boolean geometryConfirmed;
     private long nextFrame, sampleStart, encodeTime, bytes;
-    private int profile, encoded, blocked, goodSamples;
+    private int encoded, blocked;
+    private FrameQuality quality;
     private boolean retryScheduled;
     private Runnable captureFrame;
     private volatile boolean stopping;
@@ -61,8 +62,6 @@ public final class CaptureService extends Service {
     private Canvas outputCanvas;
     private final Rect imageRect = new Rect(), outputRect = new Rect();
     private final Paint downscale = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private static final int[] EDGES = {Stream.LONG_EDGE, 720, 600, 480, 360};
-    private static final int[] QUALITIES = {55, 43, 45, 43, 42};
     private java.nio.ByteBuffer rowBuffer;
     private final ByteArrayOutputStream jpeg = new ByteArrayOutputStream(64 * 1024);
     private boolean displayListening;
@@ -140,7 +139,8 @@ public final class CaptureService extends Service {
             imaging = new HandlerThread("jpeg-capture");
             imaging.start();
             imageHandler = new Handler(imaging.getLooper());
-            double scale = Math.min(1.0, (double) Stream.LONG_EDGE / Math.max(size.x, size.y));
+            quality = new FrameQuality(session.viewerJpegEdge());
+            double scale = Math.min(1.0, (double) quality.captureEdge() / Math.max(size.x, size.y));
             int width = Math.max(1, (int) Math.round(size.x * scale));
             int height = Math.max(1, (int) Math.round(size.y * scale));
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
@@ -201,8 +201,9 @@ public final class CaptureService extends Service {
             return;
         }
         long now = SystemClock.elapsedRealtimeNanos();
-        long interval = 1_000_000_000L / session.maxFps();
-        sample(session, now, interval);
+        sample(session, now);
+        FrameQuality.Plan plan = quality.current();
+        long interval = 1_000_000_000L / plan.fps();
         // Keep the last queued image until its turn, even if the screen stops changing.
         long untilDue = nextFrame - now;
         if (untilDue > 1_000_000L) {
@@ -237,7 +238,7 @@ public final class CaptureService extends Service {
             }
             padded.copyPixelsFromBuffer(pixels);
             Bitmap content = padded;
-            float scale = Math.min(1f, (float) EDGES[profile] / Math.max(width, height));
+            float scale = Math.min(1f, (float) plan.edge() / Math.max(width, height));
             if (paddedWidth != width || scale < 1f) {
                 int w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
                 if (output == null || output.getWidth() != w || output.getHeight() != h) {
@@ -251,35 +252,31 @@ public final class CaptureService extends Service {
                 content = output;
             }
             jpeg.reset();
-            if (content.compress(Bitmap.CompressFormat.JPEG, QUALITIES[profile], jpeg) && geometryConfirmed) {
-                encoded++;
-                bytes += jpeg.size();
-                session.frame(jpeg.toByteArray());
-            }
+            if (!content.compress(Bitmap.CompressFormat.JPEG, plan.quality(), jpeg)) return;
             encodeTime += SystemClock.elapsedRealtimeNanos() - now;
+            encoded++;
+            bytes += jpeg.size();
+            if (jpeg.size() > FrameQuality.MAX_FRAME_BYTES) {
+                quality.oversized();
+                blocked++;
+            } else if (geometryConfirmed) session.frame(jpeg.toByteArray());
         } catch (RuntimeException ignored) { /* image discarded if the system tears down the display */ }
     }
 
-    private void sample(HostSession session, long now, long interval) {
+    private void sample(HostSession session, long now) {
         if (sampleStart == 0) sampleStart = now;
         long elapsed = now - sampleStart;
-        if (elapsed < 1_000_000_000L) return;
+        if (elapsed < 750_000_000L) return;
         int drops = session.takePressure();
         double average = encoded == 0 ? 0 : (double) encodeTime / encoded;
+        double meanKiB = encoded == 0 ? 0 : bytes / (encoded * 1024d);
+        FrameQuality.Plan plan = quality.current();
         Log.d(Relay.LOG, String.format(Locale.ROOT,
                 "capture mode=%s cap=%d encode_fps=%.1f encode_ms=%.1f frame_kib=%.1f edge=%d quality=%d blocked=%d dropped=%d",
-                session.usesHttp() ? "http" : "ws", session.maxFps(), encoded * 1e9 / elapsed,
-                average / 1e6, encoded == 0 ? 0d : bytes / (encoded * 1024d),
-                EDGES[profile], QUALITIES[profile], blocked, drops));
-        if (blocked + drops >= Math.max(3, encoded / 6) || average > interval * .75) {
-            profile = Math.min(profile + 1, EDGES.length - 1);
-            goodSamples = 0;
-        } else if (blocked == 0 && drops == 0 && encoded >= 15 && average < interval * .55) {
-            if (++goodSamples >= 5) {
-                profile = Math.max(profile - 1, 0);
-                goodSamples = 0;
-            }
-        } else goodSamples = 0;
+                session.usesHttp() ? "http" : "ws", plan.fps(), encoded * 1e9 / elapsed,
+                average / 1e6, meanKiB,
+                plan.edge(), plan.quality(), blocked, drops));
+        quality.sample(encoded, blocked + drops, average, meanKiB);
         sampleStart = now;
         encoded = blocked = 0;
         bytes = encodeTime = 0;

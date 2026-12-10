@@ -4,6 +4,7 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -16,13 +17,11 @@ import okhttp3.WebSocketListener;
 import okio.ByteString;
 
 final class Stream {
-    static final int LONG_EDGE = 720;
-    static final int MAX_FPS = 60;
     static final int WINDOW = 10;
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
             .followRedirects(false).retryOnConnectionFailure(false)
             .connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS)
-            .pingInterval(2, TimeUnit.SECONDS).build();
+            .pingInterval(10, TimeUnit.SECONDS).build();
 
     static int sequence(ByteString bytes) {
         return ((bytes.getByte(0) & 255) << 24) | ((bytes.getByte(1) & 255) << 16)
@@ -46,6 +45,7 @@ final class Stream {
         private volatile WebSocket current;
         private volatile boolean stopped;
         private int attempts;
+        private Attempt activeAttempt;
 
         Probe(Relay.Grant grant, String role, BooleanSupplier selectedWs, Runnable lost,
               WebSocketListener payload) {
@@ -59,11 +59,16 @@ final class Stream {
         void start() {
             if (stopped || current != null || attempts >= MAX_ATTEMPTS || selectedWs.getAsBoolean()) return;
             Attempt attempt = new Attempt(++attempts);
+            activeAttempt = attempt;
             current = CLIENT.newWebSocket(grant.stream(role), attempt);
             HostSession.MAIN.postDelayed(attempt.timeout, 1_800);
         }
 
         WebSocket socket() { return current; }
+
+        void writeFailed(WebSocket ws) {
+            if (current == ws && activeAttempt != null) activeAttempt.failed(ws, true);
+        }
 
         boolean send(String text, long maxQueue) {
             WebSocket ws = current;
@@ -77,9 +82,11 @@ final class Stream {
 
         void stop() {
             stopped = true;
+            if (activeAttempt != null) HostSession.MAIN.removeCallbacks(activeAttempt.timeout);
+            activeAttempt = null;
             WebSocket ws = current;
             current = null;
-            if (ws != null) ws.cancel();
+            if (ws != null) ws.close(1000, null);
         }
 
         private final class Attempt extends WebSocketListener {
@@ -130,7 +137,7 @@ final class Stream {
                     boolean transientFailure = code == 408 || code == 409 || code == 502 || code == 503 ||
                             code == 504 || (code == 0 && cause instanceof IOException && !(cause instanceof SSLException));
                     record(opened ? "elapsed_ms" : "handshake_ms", "http=" + (code == 0 ? "-" : code) +
-                            " outcome=" + cause.getClass().getSimpleName() + " ready_ack=" + acknowledged);
+                            " outcome=" + outcome(cause) + " ready_ack=" + acknowledged);
                     failed(ws, transientFailure);
                 });
             }
@@ -143,11 +150,18 @@ final class Stream {
                 });
             }
 
+            private String outcome(Throwable cause) {
+                if (cause instanceof SocketTimeoutException && cause.getMessage() != null &&
+                        cause.getMessage().contains("receive pong")) return "pong_timeout";
+                return cause.getClass().getSimpleName();
+            }
+
             private boolean live(WebSocket ws) { return !stopped && current == ws; }
 
             private void failed(WebSocket ws, boolean retry) {
                 HostSession.MAIN.removeCallbacks(timeout);
                 current = null;
+                activeAttempt = null;
                 ws.cancel();
                 if (selectedWs.getAsBoolean()) lost.run();
                 else if (retry && attempts < MAX_ATTEMPTS) HostSession.MAIN.postDelayed(Probe.this::start, 200L * attempts);

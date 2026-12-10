@@ -3,6 +3,7 @@ package local.phoneassist;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.IOException;
 import org.json.JSONException;
@@ -37,6 +38,7 @@ final class HostSession {
     private volatile long uploadAfter;
     private int httpLanes = 1;
     private int window = Stream.WINDOW;
+    private int jpegEdge = FrameQuality.LEGACY_EDGE;
     private int sent; // image thread only
     private volatile boolean approved;
     private volatile String transport = "";
@@ -49,14 +51,16 @@ final class HostSession {
         this.grant = grant;
         active = this;
         stream = new Stream.Probe(grant, "host", () -> "ws".equals(transport),
-                () -> end("画面连接已断开，共享已结束"), new WebSocketListener() {
+                HostSession::changed, new WebSocketListener() {
             @Override public void onMessage(WebSocket ws, String text) {
                 if (ended) return;
                 try {
                     JSONObject message = new JSONObject(text);
                     String type = message.getString("type");
-                    if ("ack".equals(type)) acknowledged.accumulateAndGet(message.getInt("seq"), Math::max);
-                    else if ("state".equals(type)) MAIN.post(() -> handleState(message));
+                    if ("ack".equals(type)) {
+                        acknowledged.accumulateAndGet(message.getInt("seq"), Math::max);
+                        if (message.optBoolean("congested")) pressure.incrementAndGet();
+                    } else if ("state".equals(type)) MAIN.post(() -> handleState(message));
                     else if ("tap".equals(type) || "swipe".equals(type)) {
                         long arrived = SystemClock.elapsedRealtime();
                         MAIN.post(() -> handleGesture(message, arrived));
@@ -112,19 +116,21 @@ final class HostSession {
         if (active != this || ended) return;
         String remote = state.optString("state");
         if ("requested".equals(remote) && phase == Phase.INVITE) {
+            jpegEdge = state.optInt("viewerJpegEdge", FrameQuality.LEGACY_EDGE);
             phase = Phase.REQUESTED;
             stream.start();
             changed();
-        } else if ("sharing".equals(remote) && approved && phase == Phase.STARTING) {
+        } else if ("sharing".equals(remote) && approved) {
             String mode = state.optString("transport");
-            if (!"http".equals(mode) && !"ws".equals(mode)) return;
+            boolean fallback = "ws".equals(transport) && "http".equals(mode);
+            if ((!fallback && phase != Phase.STARTING) || (!"http".equals(mode) && !"ws".equals(mode))) return;
             phase = Phase.SHARING;
-            window = Math.max(Stream.WINDOW, Math.min(16, state.optInt("streamWindow", Stream.WINDOW)));
+            window = Math.max(1, Math.min(16, state.optInt("streamWindow", Stream.WINDOW)));
             httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
             if ("http".equals(mode)) upload = new Relay.Latest<>(httpLanes, this::publish);
             transport = mode;
             stream.selected(mode);
-            if (usesHttp() && canTap) input = new Relay.Poll(this::fetchInput, this::end);
+            if (usesHttp() && canTap) input = new Relay.Poll(this::fetchInput, this::end, false);
             changed();
         }
     }
@@ -144,21 +150,24 @@ final class HostSession {
 
     boolean streaming() { return !ended && !transport.isEmpty(); }
     int takePressure() { return pressure.getAndSet(0); }
-    int maxFps() { return usesHttp() && httpLanes == 1 ? 30 : Stream.MAX_FPS; }
+    int viewerJpegEdge() { return jpegEdge; }
 
     boolean canEncode() {
         if (ended) return false;
         if (usesHttp()) return SystemClock.elapsedRealtime() >= uploadAfter;
         WebSocket ws = stream.socket();
         return "ws".equals(transport) && ws != null && sent - acknowledged.get() < window
-                && ws.queueSize() < Relay.MAX_FRAME / 2;
+                && ws.queueSize() < FrameQuality.MAX_FRAME_BYTES;
     }
 
     boolean usesHttp() { return "http".equals(transport); }
     boolean usesParallelHttp() { return usesHttp() && httpLanes > 1; }
 
     void frame(byte[] jpeg) {
-        if (!canEncode() || jpeg.length > Relay.MAX_FRAME) return;
+        if (!canEncode()) {
+            if (!ended) pressure.incrementAndGet();
+            return;
+        }
         if (usesHttp()) {
             if (upload.offer(new Upload(httpLanes > 1 ? ++sent : 0, jpeg))) pressure.incrementAndGet();
             return;
@@ -166,12 +175,13 @@ final class HostSession {
         WebSocket ws = stream.socket();
         if (ws == null) return;
         byte[] packet = ByteBuffer.allocate(jpeg.length + 4).putInt(++sent).put(jpeg).array();
-        if (!ws.send(ByteString.of(packet))) MAIN.post(() -> end("无法发送画面，已结束共享"));
+        if (!ws.send(ByteString.of(packet))) MAIN.post(() -> stream.writeFailed(ws));
     }
 
     void end(String reason) {
         if (ended) return;
         ended = true;
+        Log.i(Relay.LOG, "end role=host mode=" + transport + " reason=" + reason);
         phase = Phase.ENDED;
         if (active == this) active = null;
         notice = reason;

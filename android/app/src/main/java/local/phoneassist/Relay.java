@@ -26,7 +26,7 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 
 final class Relay {
-    static final int FRAME_PIPELINE = 6;
+    static final int FRAME_PIPELINE = 4;
     static final int MAX_FRAME = 768 * 1024;
     static final String LOG = "PhoneAssist";
     static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{32}");
@@ -135,6 +135,8 @@ final class Relay {
         Request.Builder post = new Request.Builder().url(origin + path)
                 .post(RequestBody.create(request, contentType == null ? null : MediaType.get(contentType)));
         if (token != null) post.header("Authorization", "Bearer " + token);
+        if ("/v4/join".equals(path)) post.header("X-View-Jpeg-Edge", Integer.toString(FrameQuality.VIEW_EDGE));
+        if ("/v4/join".equals(path) || "/v4/create".equals(path)) post.header("X-Stream-Recovery", "1");
         if (previous > 0) post.header("X-Last-Frame", Integer.toString(previous));
         if (captureSeq > 0) post.header("X-Capture-Seq", Integer.toString(captureSeq));
         if (parallel) post.header("X-Frame-Pipeline", "1");
@@ -179,11 +181,15 @@ final class Relay {
         private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
         private final Tick tick;
         private final Consumer<String> end;
+        private final boolean decidesSession;
         private long lastSuccess = SystemClock.elapsedRealtime();
 
-        Poll(Tick tick, Consumer<String> end) {
+        Poll(Tick tick, Consumer<String> end) { this(tick, end, true); }
+
+        Poll(Tick tick, Consumer<String> end, boolean decidesSession) {
             this.tick = tick;
             this.end = end;
+            this.decidesSession = decidesSession;
             schedule(0);
         }
 
@@ -198,10 +204,12 @@ final class Relay {
                 lastSuccess = SystemClock.elapsedRealtime();
                 schedule(delay);
             } catch (Ended expired) {
-                HostSession.MAIN.post(() -> end.accept("会话已结束或邀请码已过期"));
+                if (decidesSession) HostSession.MAIN.post(() -> end.accept("会话已结束或邀请码已过期"));
+                else schedule(650);
             } catch (IOException | JSONException temporary) {
-                if (SystemClock.elapsedRealtime() - lastSuccess >= 8_000) {
-                    HostSession.MAIN.post(() -> end.accept("与中继的连接已中断，请检查电脑端中继和隧道"));
+                if (decidesSession && SystemClock.elapsedRealtime() - lastSuccess >= 16_000) {
+                    Log.i(LOG, "status_timeout cause=" + temporary.getClass().getSimpleName());
+                    HostSession.MAIN.post(() -> end.accept("与中继的连接已中断，请检查网络和中继服务"));
                 } else schedule(650);
             }
         }

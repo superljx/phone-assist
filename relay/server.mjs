@@ -9,6 +9,11 @@ const MAX_FRAME = 768 * 1024;
 const STREAM_WINDOW = 10;
 const V4_STREAM_WINDOW = 16;
 const FRAME_PIPELINE = 6;
+const LEGACY_JPEG_EDGE = 720;
+const HIGH_JPEG_EDGE = 1280;
+const RECOVERY_WINDOW = 6;
+const RECOVERY_BUFFER_BYTES = 96 * 1024;
+const RECOVERY_LEASE_MS = 16_000;
 const STREAM_WAIT = 2_000;
 const POLL_WAIT = 850;
 const auth = (req) => (req.headers.authorization ?? '').match(/^Bearer ([A-Za-z0-9_-]{32})$/)?.[1] ?? '';
@@ -82,8 +87,9 @@ export function makeRelay({
     maxPayload: MAX_FRAME + 4, perMessageDeflate: false });
   let createTimes = [];
 
-  function close(s) {
+  function close(s, reason) {
     if (!sessions.delete(s.id)) return;
+    if (reason) log(`end transport=${s.transport ?? 'pending'} reason=${reason}`);
     invites.delete(s.invite);
     s.frame = s.tap = null;
     clearTimeout(s.streamTimer);
@@ -94,8 +100,14 @@ export function makeRelay({
     for (const ws of [s.hostSocket, s.viewSocket]) ws?.terminate();
   }
 
+  const canRecover = (s) => s.hostRecovery && s.viewRecovery;
+  const streamWindow = (s) => s.version === '4'
+    ? canRecover(s) ? RECOVERY_WINDOW : V4_STREAM_WINDOW
+    : STREAM_WINDOW;
+
   const snapshot = (s) => ({ type: 'state', state: s.state, canControl: s.canTap, transport: s.transport,
-    ...(s.version === '4' ? { framePipeline: FRAME_PIPELINE, streamWindow: V4_STREAM_WINDOW } : {}) });
+    ...(s.version === '4' ? { framePipeline: FRAME_PIPELINE, streamWindow: streamWindow(s),
+      viewerJpegEdge: s.viewerJpegEdge } : {}) });
   function state(s) {
     const update = snapshot(s);
     send(s.hostSocket, update);
@@ -130,9 +142,9 @@ export function makeRelay({
 
   function forward(s, packet) {
     const viewer = s.viewSocket;
-    const window = s.version === '4' ? V4_STREAM_WINDOW : STREAM_WINDOW;
-    if (viewer?.readyState !== WebSocket.OPEN || s.outstanding.length >= window ||
-        viewer.bufferedAmount > MAX_FRAME) return false;
+    const bufferLimit = canRecover(s) ? RECOVERY_BUFFER_BYTES : MAX_FRAME;
+    if (viewer?.readyState !== WebSocket.OPEN || s.outstanding.length >= streamWindow(s) ||
+        viewer.bufferedAmount > bufferLimit) return false;
     const seq = packet.readUInt32BE(0);
     recordFrame(s, seq);
     s.outstanding.push(seq);
@@ -173,10 +185,11 @@ export function makeRelay({
 
   function sweep(t) {
     for (const s of sessions.values()) {
-      if (t - s.hostSeen >= leaseMs ||
-          (s.viewer && t - s.viewSeen >= leaseMs) ||
-          (s.state !== 'sharing' && t - s.created >= inviteMs) ||
-          t - s.created >= 30 * 60_000) close(s);
+      const lease = s.state === 'sharing' && canRecover(s) ? Math.max(leaseMs, RECOVERY_LEASE_MS) : leaseMs;
+      if (t - s.hostSeen >= lease) close(s, 'host_lease');
+      else if (s.viewer && t - s.viewSeen >= lease) close(s, 'view_lease');
+      else if ((s.state !== 'sharing' && t - s.created >= inviteMs) ||
+               t - s.created >= 30 * 60_000) close(s, 'expired');
       else decideTransport(s, t);
     }
   }
@@ -230,7 +243,8 @@ export function makeRelay({
           frame: null, tap: null, lastTapAt: -Infinity, version: pairing[1],
           transport: null, hostSocket: null, viewSocket: null, hostReady: false, viewReady: false,
           sent: [], outstanding: [], viewAck: 0, wsPending: null,
-          frameWaiters: new Set(), pipelineSent: 0, captureSeq: 0 };
+          frameWaiters: new Set(), pipelineSent: 0, captureSeq: 0, viewerJpegEdge: LEGACY_JPEG_EDGE,
+          hostRecovery: pairing[1] === '4' && req.headers['x-stream-recovery'] === '1', viewRecovery: false };
         sessions.set(s.id, s);
         invites.set(s.invite, s);
         return reply(res, 201, { id: s.id, token: s.host, invite: s.invite });
@@ -240,6 +254,10 @@ export function makeRelay({
         if (!s || s.version !== pairing[1]) throw new Reject(404);
         invites.delete(key);
         s.viewer = token(24);
+        if (s.version === '4' && req.headers['x-view-jpeg-edge'] === String(HIGH_JPEG_EDGE)) {
+          s.viewerJpegEdge = HIGH_JPEG_EDGE;
+        }
+        s.viewRecovery = s.version === '4' && req.headers['x-stream-recovery'] === '1';
         s.viewSeen = t;
         s.state = 'requested';
         state(s);
@@ -251,7 +269,7 @@ export function makeRelay({
       const isViewer = s && equal(key, s.viewer);
       if (!isHost && !isViewer) throw new Reject(404);
       if (action === 'close') {
-        close(s);
+        close(s, isHost ? 'host_stop' : 'view_stop');
         return reply(res, 204);
       }
       if (match[1] === s.version && (s.version === '3' || s.version === '4')) {
@@ -430,17 +448,31 @@ export function makeRelay({
       s[slot] = ws;
       s[seen] = now();
       ws.on('pong', () => { s[seen] = now(); });
-      const disconnected = () => {
-        if (s[slot] !== ws) return;
+      const disconnected = (transient) => {
+        if (sessions.get(s.id) !== s || s[slot] !== ws) return;
         s[slot] = null;
         s[ready] = false;
         ws.terminate();
-        if (s.version === '2' || s.transport === 'ws') close(s);
+        const role = host ? 'host' : 'view';
+        if (s.transport === 'ws' && transient && canRecover(s)) {
+          // Keep the approval and monotonic frame numbers. Drop all work from the old connection.
+          s.transport = 'http';
+          s.sent = [];
+          s.outstanding = [];
+          s.wsPending = s.frame = s.tap = null;
+          s.viewAck = 0;
+          log(`transport=http fallback=${role}_ws_lost`);
+          state(s);
+          // Detaching both sockets first ensures their close events cannot end the HTTPS session.
+          const other = host ? s.viewSocket : s.hostSocket;
+          s.hostSocket = s.viewSocket = null;
+          other?.terminate();
+        } else if (s.version === '2' || s.transport === 'ws') close(s, `${role}_ws_lost`);
       };
-      ws.on('error', disconnected);
-      ws.on('close', disconnected);
+      ws.on('error', (error) => disconnected(!String(error.code).startsWith('WS_ERR_')));
+      ws.on('close', (code) => disconnected([1001, 1006, 1011, 1012, 1013].includes(code)));
       const invalid = () => {
-        if (s.version === '2' || s.transport === 'ws') close(s);
+        if (s.version === '2' || s.transport === 'ws') close(s, host ? 'invalid_host_ws' : 'invalid_view_ws');
         else ws.terminate();
       };
       ws.on('message', (data, binary) => {
