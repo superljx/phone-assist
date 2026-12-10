@@ -3,31 +3,42 @@ package local.phoneassist;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -47,8 +58,7 @@ import okio.ByteString;
 public final class MainActivity extends Activity {
     private static final int RECORD = 12;
     private static final int NOTIFY = 13;
-    private static final int INK = 0xff17352f;
-    private static final int BACKGROUND = 0xfff1f6f3;
+    private AssistUi ui;
     private final Runnable observer = this::render;
     private String origin = "";
     private String inviteText = "";
@@ -58,10 +68,14 @@ public final class MainActivity extends Activity {
     private boolean visible;
     private Viewer viewer;
     private Preview preview;
-    private TextView status;
+    private TextView homeNotice;
+    private Button createButton, joinButton;
+    private TextView viewerStatus, viewerMeter, viewerEmpty;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        ui = new AssistUi(this);
+        getWindow().setDecorFitsSystemWindows(false);
         origin = getPreferences(MODE_PRIVATE).getString("relay", "");
         CaptureService.prepareChannel(this);
     }
@@ -76,89 +90,301 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         visible = false;
         if (HostSession.observer == observer) HostSession.observer = null;
-        if (busy) { busy = false; operation++; }
+        if (busy) {
+            busy = false;
+            operation++;
+            HostSession.notice = "连接已取消";
+        }
         if (viewer != null) viewer.end("你已退出观看");
         super.onStop();
     }
 
     private void render() {
         if (!visible) return;
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setBackgroundColor(BACKGROUND);
-        column.setOnApplyWindowInsetsListener((view, insets) -> {
+        boolean watching = viewer != null;
+        int barMode = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS |
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(watching ? AssistUi.VIEWER : AssistUi.PAPER);
+        int side = ui.dp(watching ? 12 : 20);
+        root.setFocusableInTouchMode(true); // keep the IME closed until a field is tapped
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            var controller = view.getWindowInsetsController();
+            if (controller != null) controller.setSystemBarsAppearance(watching ? 0 : barMode, barMode);
             var safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(dp(20) + safe.left, dp(16) + safe.top, dp(20) + safe.right, dp(16) + safe.bottom);
+            int bottom = Math.max(safe.bottom, insets.getInsets(WindowInsets.Type.ime()).bottom);
+            view.setPadding(side + safe.left, ui.dp(watching ? 6 : 12) + safe.top,
+                    side + safe.right, ui.dp(8) + bottom);
             return insets;
         });
-        TextView title = label(column, "手机协助", 27);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        if (viewer != null) {
-            status = label(column, "等待对方确认并开始共享…", 16);
-            preview = new Preview();
-            column.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1));
-            button(column, "结束观看", () -> viewer.end("你已结束观看"));
-            setContentView(column);
-            return;
-        }
-
-        preview = null;
-        status = null;
-        ScrollView scroll = new ScrollView(this);
-        column.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(body);
-        String notice = HostSession.notice;
-        if (!notice.isEmpty()) label(body, notice, 16);
-        HostSession host = HostSession.active;
-        if (host != null) {
-            renderHost(body, host);
+        homeNotice = null;
+        createButton = null;
+        joinButton = null;
+        if (watching) {
+            renderViewer(root);
         } else {
-            label(body, "两台手机填同一个 HTTPS 中继地址。被协助者先生成一次性邀请码。", 16);
-            EditText address = input(body, "https://你的中继地址", origin, InputType.TYPE_TEXT_VARIATION_URI);
-            Button create = button(body, "生成邀请码", () -> begin(address, null));
-            create.setEnabled(!busy);
-            EditText invite = input(body, "粘贴一次性邀请码", inviteText, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-            Button join = button(body, "加入协助", () -> begin(address, invite.getText().toString().trim()));
-            join.setEnabled(!busy);
-            button(body, "设置操控权限（可选）", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+            preview = null;
+            viewerStatus = null;
+            viewerMeter = null;
+            viewerEmpty = null;
+            ScrollView scroll = new ScrollView(this);
+            scroll.setClipToPadding(false);
+            scroll.setVerticalScrollBarEnabled(false);
+            root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+            LinearLayout body = pageColumn();
+            scroll.addView(body, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+            HostSession host = HostSession.active;
+            if (host == null) {
+                renderHome(body);
+            } else {
+                renderHost(body, host);
+                LinearLayout footer = pageColumn();
+                LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(-1, -2);
+                footerParams.gravity = Gravity.CENTER_HORIZONTAL;
+                root.addView(footer, footerParams);
+                ui.space(footer, 8);
+                boolean started = host.phase == HostSession.Phase.SHARING;
+                ui.button(footer, started ? "结束共享" : "取消协助", AssistUi.Action.STOP,
+                        () -> host.end(started ? "你已结束共享" : "你已取消协助"));
+            }
         }
-        setContentView(column);
+        setContentView(root);
+        root.requestFocus();
+        root.requestApplyInsets();
+    }
+
+    private LinearLayout pageColumn() {
+        LinearLayout body = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int width = Math.min(MeasureSpec.getSize(widthSpec), ui.dp(520));
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightSpec);
+            }
+        };
+        body.setOrientation(LinearLayout.VERTICAL);
+        return body;
+    }
+
+    private void renderHome(LinearLayout body) {
+        LinearLayout hero = new LinearLayout(this);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setBackground(ui.surface(AssistUi.VIEWER, 24, 0));
+        ui.pad(hero, 20, 17);
+        body.addView(hero, -1, -2);
+        LinearLayout words = ui.column();
+        hero.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.caption(words, "PHONE ASSIST", AssistUi.MINT);
+        ui.space(words, 3);
+        ui.heading(words, "手机协助", 30, AssistUi.CARD);
+        ui.space(words, 4);
+        ui.text(words, "在另一部手机上看见问题，\n一步步帮对方解决。", 14, 0xffcee0d5);
+        var config = getResources().getConfiguration();
+        if (config.screenWidthDp >= 340 && config.fontScale <= 1.3f) {
+            ImageView art = new ImageView(this);
+            art.setImageResource(R.drawable.hero_phones);
+            art.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            hero.addView(art, ui.dp(104), ui.dp(104));
+        }
+        ui.space(body, 14);
+        homeNotice = ui.text(body, "", 14, AssistUi.INK);
+        homeNotice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ui.pad(homeNotice, 13, 9);
+
+        LinearLayout relay = ui.card(body);
+        TextView fieldLabel = ui.heading(relay, "中继地址", 16, AssistUi.INK);
+        ui.text(relay, "两台手机填写同一个 HTTPS 地址。", 14, AssistUi.MUTED);
+        ui.space(relay, 8);
+        EditText address = ui.field(relay, fieldLabel, "https://relay.example.com", origin,
+                InputType.TYPE_TEXT_VARIATION_URI, value -> origin = value);
+        ui.space(body, 10);
+
+        LinearLayout ask = ui.card(body);
+        ui.section(ask, "01", "我需要帮助", "把这台手机的画面分享给对方。");
+        ui.space(ask, 10);
+        createButton = ui.button(ask, "生成邀请码", AssistUi.Action.PRIMARY, () -> begin(address, null));
+        ui.space(body, 10);
+
+        LinearLayout join = ui.card(body);
+        ui.section(join, "02", "我来帮忙", "填写对方的邀请码，等待对方确认。");
+        ui.space(join, 10);
+        EditText invite = ui.field(join, null, "粘贴 32 字符邀请码", inviteText,
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+                value -> inviteText = value);
+        ui.space(join, 8);
+        joinButton = ui.button(join, "加入协助", AssistUi.Action.SECONDARY,
+                () -> begin(address, invite.getText().toString().trim()));
+        ui.space(body, 12);
+        TextView help = ui.text(body, "共享前由你确认，也能随时结束。", 13, AssistUi.MUTED);
+        help.setGravity(Gravity.CENTER);
+        ui.space(body, 4);
+        updateHome(false);
+    }
+
+    private void updateHome(boolean reveal) {
+        if (homeNotice == null) return;
+        String notice = HostSession.notice;
+        homeNotice.setText(notice);
+        homeNotice.setVisibility(notice.isEmpty() ? View.GONE : View.VISIBLE);
+        homeNotice.setBackground(ui.surface(busy ? AssistUi.PALE : 0xfff0ede1, 12, 0));
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) homeNotice.getLayoutParams();
+        params.bottomMargin = ui.dp(10);
+        homeNotice.setLayoutParams(params);
+        createButton.setEnabled(!busy);
+        joinButton.setEnabled(!busy);
+        if (reveal && !notice.isEmpty()) {
+            TextView banner = homeNotice;
+            banner.post(() -> banner.requestRectangleOnScreen(new Rect(0, 0, banner.getWidth(), banner.getHeight())));
+        }
     }
 
     private void renderHost(LinearLayout body, HostSession host) {
+        ui.heading(body, "手机协助", 16, AssistUi.MUTED);
+        ui.space(body, 14);
         switch (host.phase) {
             case INVITE -> {
-                label(body, "把邀请码发给你认识的协助者。邀请码仅能使用一次，2 分钟内有效。", 16);
-                label(body, host.grant.invite(), 19).setTextIsSelectable(true);
-                button(body, "分享邀请码", () -> startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, host.grant.invite()),
+                ui.tag(body, "1 / 3 · 邀请", false);
+                ui.space(body, 8);
+                ui.heading(body, "邀请对方加入", 28, AssistUi.INK);
+                ui.space(body, 6);
+                ui.text(body, "把邀请码发给你认识的协助者。对方加入后，还需要你确认共享。", 16, AssistUi.MUTED);
+                ui.space(body, 16);
+                LinearLayout card = ui.card(body);
+                ui.heading(card, "一次性邀请码", 16, AssistUi.INK);
+                ui.space(card, 8);
+                String invite = host.grant.invite();
+                TextView code = ui.text(card, invite.substring(0, 16) + "\n" + invite.substring(16), 18, AssistUi.INK);
+                code.setTypeface(AssistUi.MONO);
+                code.setGravity(Gravity.CENTER);
+                code.setLetterSpacing(0.06f);
+                code.setBackground(ui.surface(AssistUi.PALE, 12, 0));
+                ui.pad(code, 8, 12);
+                ui.space(card, 8);
+                ui.text(card, "仅可加入一次 · 请在 2 分钟内开始共享", 13, AssistUi.MUTED);
+                ui.space(card, 12);
+                ui.button(card, "分享邀请码", AssistUi.Action.PRIMARY, () -> startActivity(Intent.createChooser(
+                        new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, invite),
                         "发送一次性邀请码")));
+                ui.space(card, 8);
+                ui.button(card, "复制邀请码", AssistUi.Action.SECONDARY, () -> copyInvite(invite));
             }
             case REQUESTED -> {
-                label(body, "有人使用邀请码申请协助。请确认是你邀请的人。", 16);
+                ui.tag(body, "2 / 3 · 确认权限", false);
+                ui.space(body, 8);
+                ui.heading(body, "有人请求协助", 28, AssistUi.INK);
+                ui.space(body, 6);
+                ui.text(body, "请确认是你刚邀请的人，再决定对方能做什么。", 16, AssistUi.MUTED);
+                ui.space(body, 16);
+                LinearLayout card = ui.card(body);
+                ui.heading(card, "默认仅观看", 18, AssistUi.INK);
+                ui.space(card, 4);
+                ui.text(card, "同意共享后，对方只能看见你的屏幕。", 14, AssistUi.MUTED);
+                ui.space(card, 8);
+                boolean ready = TapAccessibility.ready();
                 CheckBox allow = new CheckBox(this);
                 allow.setText("本次允许对方点击和滑动");
-                allow.setEnabled(TapAccessibility.ready());
-                body.addView(allow);
-                if (!TapAccessibility.ready()) {
-                    label(body, "开启「手机协助 · 远程操控」后才可勾选。只看画面无需开启。", 14);
-                    button(body, "去系统设置", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                allow.setTextSize(16);
+                allow.setMinHeight(ui.dp(48));
+                allow.setTextColor(AssistUi.INK);
+                allow.setButtonTintList(ColorStateList.valueOf(ready ? AssistUi.FOREST : AssistUi.MUTED));
+                allow.setEnabled(ready);
+                card.addView(allow, -1, -2);
+                if (!ready) {
+                    ui.text(card, "需要对方代操作时，先在系统无障碍设置中开启「手机协助 · 远程操控」。", 14, AssistUi.MUTED);
+                    ui.space(card, 8);
+                    ui.button(card, "打开无障碍设置", AssistUi.Action.SECONDARY,
+                            () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
                 }
-                button(body, "同意并选择屏幕共享", () -> requestProjection(host, allow.isChecked()));
+                ui.space(body, 14);
+                ui.button(body, "同意并选择屏幕共享", AssistUi.Action.PRIMARY,
+                        () -> requestProjection(host, allow.isChecked()));
             }
-            case CONSENT -> label(body, "等待系统开始共享…", 16);
-            case STARTING -> label(body, host.canNegotiate() ? "正在选择画面连接…" : "等待系统开始共享…", 16);
+            case CONSENT, STARTING -> {
+                ui.tag(body, "2 / 3 · 准备共享", false);
+                ui.space(body, 8);
+                ui.heading(body, host.canNegotiate() ? "正在连接画面" : "正在准备共享", 28, AssistUi.INK);
+                ui.space(body, 6);
+                ui.text(body, host.canNegotiate() ? "连接就绪后，对方即可看见画面。" : "请在系统窗口中确认屏幕共享。", 16, AssistUi.MUTED);
+            }
             case SHARING -> {
-                label(body, host.canTap ? "共享中 · 对方可以点击和滑动" : "共享中 · 只允许观看", 18);
-                if (host.usesHttp()) label(body, "已使用 HTTPS 兼容模式，画面帧率可能较低。", 14);
+                ui.tag(body, "3 / 3 · 共享中", true);
+                ui.space(body, 8);
+                ui.heading(body, "正在共享屏幕", 28, AssistUi.INK);
+                ui.space(body, 6);
+                ui.text(body, "你可以返回需要帮助的页面。", 16, AssistUi.MUTED);
+                ui.space(body, 16);
+                LinearLayout card = ui.card(body);
+                ui.caption(card, "本次权限", AssistUi.MUTED);
+                ui.space(card, 4);
+                ui.heading(card, host.canTap ? "观看、点击和滑动" : "仅观看", 20, AssistUi.INK);
+                if (host.usesHttp()) {
+                    ui.space(card, 5);
+                    ui.text(card, "当前使用 HTTPS 兼容模式，画面可能较慢。", 14, AssistUi.MUTED);
+                }
+                ui.space(body, 12);
+                ui.text(body, "也可以从系统通知随时结束共享。", 14, AssistUi.MUTED);
             }
             default -> { }
         }
-        button(body, "结束协助", () -> host.end("你已结束协助"));
+        ui.space(body, 8);
     }
 
+    private void copyInvite(String invite) {
+        ClipData clip = ClipData.newPlainText("手机协助邀请码", invite);
+        PersistableBundle labels = new PersistableBundle();
+        labels.putBoolean("android.content.extra.IS_SENSITIVE", true);
+        clip.getDescription().setExtras(labels);
+        getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            Toast.makeText(this, "邀请码已复制", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void renderViewer(LinearLayout root) {
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header, -1, -2);
+        LinearLayout copy = ui.column();
+        header.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.heading(copy, "远程画面", 20, AssistUi.CARD);
+        viewerStatus = ui.text(copy, "等待对方确认", 14, AssistUi.MINT);
+        viewerStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        viewerMeter = ui.text("", 12, AssistUi.MINT);
+        viewerMeter.setTypeface(AssistUi.MONO);
+        viewerMeter.setGravity(Gravity.CENTER);
+        ui.pad(viewerMeter, 8, 4);
+        viewerMeter.setBackground(ui.surface(0xff244437, 8, 0));
+        header.addView(viewerMeter, -2, -2);
+        viewerMeter.setVisibility(View.GONE);
+        ui.space(root, 7);
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackground(ui.surface(AssistUi.STAGE, 16, 0xff30463e));
+        ui.pad(stage, 1, 1);
+        root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        preview = new Preview();
+        stage.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        viewerEmpty = ui.text("等待画面\n对方开始共享后，画面会显示在这里。", 15, 0xffc9ded0);
+        viewerEmpty.setGravity(Gravity.CENTER);
+        ui.pad(viewerEmpty, 14, 4);
+        stage.addView(viewerEmpty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        ui.space(root, 8);
+        Viewer current = viewer;
+        ui.button(root, "结束观看", AssistUi.Action.STOP_DARK, () -> current.end("你已结束观看"));
+    }
+
+    private void updateViewer(Viewer current) {
+        if (viewer != current || preview == null || viewerStatus == null) return;
+        boolean hasFrame = preview.drawn != 0;
+        String state;
+        if (hasFrame) {
+            state = (current.canControl ? "可点击和滑动" : "仅观看") +
+                    ("http".equals(current.transport) ? " · HTTPS 兼容" : "");
+        } else if (!current.transport.isEmpty()) {
+            state = "已连接，等待首帧";
+        } else {
+            state = current.negotiating ? "正在连接画面" : "等待对方确认";
+        }
+        if (!state.contentEquals(viewerStatus.getText())) viewerStatus.setText(state);
+        viewerEmpty.setVisibility(hasFrame ? View.GONE : View.VISIBLE);
+    }
     private void begin(EditText field, String code) {
         if (busy || viewer != null || HostSession.active != null) return;
         origin = field.getText().toString().trim();
@@ -184,6 +410,8 @@ public final class MainActivity extends Activity {
         }
         getPreferences(MODE_PRIVATE).edit().putString("relay", origin).apply();
         busy = true;
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(field.getWindowToken(), 0);
+        if (getCurrentFocus() != null) getCurrentFocus().clearFocus();
         final int generation = ++operation;
         show(code == null ? "正在生成邀请码…" : "正在加入协助…");
         new Thread(() -> {
@@ -209,7 +437,7 @@ public final class MainActivity extends Activity {
                     busy = false;
                     show(e instanceof IOException && e.getMessage() != null &&
                             (e.getMessage().startsWith("邀请码") || e.getMessage().startsWith("中继"))
-                            ? e.getMessage() : "无法连接中继，请检查地址和电脑端隧道");
+                            ? e.getMessage() : "无法连接中继，请检查地址和中继是否在线");
                 });
             }
         }, "relay-connect").start();
@@ -263,36 +491,9 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void show(String notice) { HostSession.notice = notice; render(); }
-    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-
-    private TextView label(LinearLayout column, String text, int size) {
-        TextView label = new TextView(this);
-        label.setTextColor(INK);
-        label.setTextSize(size);
-        label.setText(text);
-        label.setPadding(0, dp(7), 0, dp(7));
-        column.addView(label);
-        return label;
-    }
-
-    private EditText input(LinearLayout column, String hint, String initial, int type) {
-        EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | type);
-        input.setSingleLine(true);
-        input.setHint(hint);
-        input.setText(initial);
-        column.addView(input, -1, -2);
-        return input;
-    }
-
-    private Button button(LinearLayout column, String text, Runnable action) {
-        Button button = new Button(this);
-        button.setAllCaps(false);
-        button.setText(text);
-        button.setOnClickListener(v -> action.run());
-        column.addView(button, -1, -2);
-        return button;
+    private void show(String notice) {
+        HostSession.notice = notice;
+        updateHome(true);
     }
 
     private record Frame(int seq, Bitmap bitmap) { }
@@ -367,13 +568,17 @@ public final class MainActivity extends Activity {
         private void handleState(JSONObject state) {
             if (closed || viewer != this || !transport.isEmpty()) return;
             String remote = state.optString("state");
-            if ("negotiating".equals(remote)) negotiating = true;
+            if ("negotiating".equals(remote)) {
+                negotiating = true;
+                updateViewer(this);
+            }
             String mode = state.optString("transport");
             if (!"sharing".equals(remote) || (!"http".equals(mode) && !"ws".equals(mode))) return;
             canControl = state.optBoolean("canControl");
             selectedAt = SystemClock.elapsedRealtime();
             transport = mode;
             stream.selected(mode);
+            updateViewer(this);
         }
 
         private void sendGesture(QueuedGesture gesture) {
@@ -444,14 +649,11 @@ public final class MainActivity extends Activity {
             if (closed || viewer != this || preview == null) return;
             long now = SystemClock.elapsedRealtime();
             double fps = preview.drawCount * 1_000.0 / Math.max(1, now - lastReport);
-            if (status != null) {
-                if (transport.isEmpty()) status.setText(negotiating ? "正在选择画面连接…" : "等待对方确认并开始共享…");
-                else if (preview.drawn == 0) status.setText("等待第一张画面…");
-                else status.setText(String.format(Locale.ROOT, "%s%s · %.1f fps",
-                        "http".equals(transport) ? "HTTPS 兼容模式 · " : "",
-                        canControl ? "点击或滑动画面" : "仅观看", fps));
+            if (preview.drawn != 0) {
+                viewerMeter.setText(String.format(Locale.ROOT, "%.1f fps", fps));
+                viewerMeter.setVisibility(View.VISIBLE);
+                Log.d(Relay.LOG, String.format(Locale.ROOT, "render mode=%s fps=%.1f", transport, fps));
             }
-            if (preview.drawn != 0) Log.d(Relay.LOG, String.format(Locale.ROOT, "render mode=%s fps=%.1f", transport, fps));
             preview.drawCount = 0;
             lastReport = now;
             HostSession.MAIN.postDelayed(meter, 1_000);
@@ -507,7 +709,6 @@ public final class MainActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            canvas.drawColor(INK);
             if (next == null) return;
             Bitmap image = next.bitmap();
             float scale = Math.min((float) getWidth() / image.getWidth(), (float) getHeight() / image.getHeight());
@@ -516,7 +717,11 @@ public final class MainActivity extends Activity {
             rect.set(x, y, x + w, y + h);
             canvas.drawBitmap(image, null, rect, paint);
             if (drawn != next.seq()) {
-                if (drawn == 0 && viewer != null) viewer.firstRender();
+                if (drawn == 0 && viewer != null) {
+                    Viewer current = viewer;
+                    current.firstRender();
+                    post(() -> updateViewer(current));
+                }
                 drawn = next.seq();
                 drawCount++;
             }

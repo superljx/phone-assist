@@ -1,0 +1,15 @@
+<resources>
+    <color name="assist_forest">#163C2F</color>
+    <color name="assist_paper">#F7F6EF</color>
+    <style name="Theme.PhoneAssist" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/assist_forest</item>
+        <item name="android:windowBackground">@color/assist_paper</item>
+        <item name="android:windowSplashScreenBackground">@color/assist_paper</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

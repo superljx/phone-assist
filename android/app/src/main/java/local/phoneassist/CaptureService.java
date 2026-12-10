@@ -165,10 +165,10 @@ public final class CaptureService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setSmallIcon(R.drawable.ic_sharing)
                 .setContentTitle("手机协助 · 正在共享屏幕")
                 .setContentText(session.canTap ? "本次会话允许对方点击和滑动" : "本次会话仅允许观看")
-                .setColor(0xff124d45).setOngoing(true).setContentIntent(open)
+                .setColor(AssistUi.FOREST).setOngoing(true).setContentIntent(open)
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 .addAction(new Notification.Action.Builder(null, "结束共享", stop).build()).build();
     }
