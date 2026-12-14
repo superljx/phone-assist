@@ -73,9 +73,34 @@ public final class VoiceService extends Service {
         audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
         return true;
     }
+    private boolean routed;
+    boolean speaker() {
+        if (audio == null) return false;
+        try {
+            var device = audio.getCommunicationDevice();
+            return device != null && device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
+        } catch (RuntimeException ignored) { return false; }
+    }
+    boolean toggleRoute() {
+        if (audio == null) return false;
+        try {
+            int target = speaker() ? AudioDeviceInfo.TYPE_BUILTIN_EARPIECE : AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
+            for (var device : audio.getAvailableCommunicationDevices()) {
+                if (device.getType() == target && audio.setCommunicationDevice(device)) {
+                    routed = true;
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) { }
+        return false;
+    }
     void release() {
         owner = null;
         if (audio != null) {
+            if (routed) {
+                try { audio.clearCommunicationDevice(); } catch (RuntimeException ignored) { }
+                routed = false;
+            }
             try { audio.abandonAudioFocusRequest(request); } catch (RuntimeException ignored) { }
             try { audio.setMode(priorMode); } catch (RuntimeException ignored) { }
             audio = null;

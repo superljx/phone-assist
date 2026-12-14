@@ -27,12 +27,13 @@ final class VoicePanel {
         // A previously dispatched remote swipe may still be finishing as the host returns.
         safeAfter = SystemClock.elapsedRealtime() + (dark ? 0 : 850);
     }
-    void detach() { voice.observer = null; }
+    void detach() { voice.observer = voice.statsObserver = null; }
     private void action(LinearLayout row, String text, AssistUi.Action style, Runnable task) {
         Button button = ui.button(row, text, style, task);
         var params = new LinearLayout.LayoutParams(0, -2, 1);
         if (row.getChildCount() > 1) params.setMarginStart(ui.dp(8));
         button.setLayoutParams(params);
+        button.setTextSize(14);
         button.setFilterTouchesWhenObscured(true);
         ui.pad(button, 4, 6);
     }
@@ -40,6 +41,7 @@ final class VoicePanel {
         if (SystemClock.elapsedRealtime() >= safeAfter) activity.requestVoice(voice);
     }
     void refresh() {
+        voice.statsObserver = null;
         panel.removeAllViews();
         int color = dark ? AssistUi.MINT : AssistUi.FOREST;
         var stop = dark ? STOP_DARK : STOP;
@@ -59,6 +61,8 @@ final class VoicePanel {
             clock.setTextColor(color);
             panel.addView(clock);
             clock.start();
+            var stats = ui.text(panel, voice.quality(), 12, color);
+            voice.statsObserver = () -> stats.setText(voice.quality());
         }
         var row = new LinearLayout(activity);
         panel.addView(row, -1, -2);
@@ -71,7 +75,8 @@ final class VoicePanel {
             case RINGING, CONNECTING -> action(row, "取消语音", stop, voice::hangup);
             case ACTIVE, INTERRUPTED -> {
                 action(row, voice.muted() ? "取消静音" : "静音", SECONDARY, voice::toggleMute);
-                action(row, "挂断语音", stop, voice::hangup);
+                action(row, voice.speaker() ? "听筒" : "外放", SECONDARY, voice::toggleRoute);
+                action(row, "挂断", stop, voice::hangup);
             }
         }
         if (dark) action(row, "结束观看", STOP_DARK, activity::stopViewing);

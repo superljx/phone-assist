@@ -9,7 +9,9 @@ function iceConfig() {
   if (VOICE_TURN && VOICE_TURN_SECRET) {
     const username = `${Math.floor(Date.now() / 1000) + 1860}:${randomBytes(12).toString('hex')}`;
     const password = createHmac('sha1', VOICE_TURN_SECRET).update(username).digest('base64');
-    ice.push({ url: VOICE_TURN, username, password });
+    for (const url of VOICE_TURN.split(',').map(s => s.trim()).filter(Boolean)) {
+      ice.push({ url, username, password });
+    }
   }
   return { ice, relayOnly: VOICE_RELAY_ONLY === '1' };
 }
@@ -27,11 +29,23 @@ export function voiceSignaling() {
     if (!v.call) return;
     const { callId, timer } = v.call;
     clearTimeout(timer);
+    clearTimeout(v.call.grace);
     v.call = null;
     for (const ws of [v.host, v.view]) send(ws, { type: 'ended', callId, reason });
   }
   function update(v) {
     for (const ws of [v.host, v.view]) send(ws, { type: 'available', ready: !!(v.host && v.view) });
+  }
+  function restart(v) {
+    const c = v.call;
+    if (!c?.recover || !v.host || !v.view) return;
+    if (c.round >= 2) return finish(v, 'lost');
+    clearTimeout(c.grace);
+    c.grace = null;
+    c.phase = 'accepted';
+    c.candidates = 0;
+    c.round++;
+    for (const ws of [v.host, v.view]) send(ws, { type: 'restart', callId: c.callId, round: c.round, ...iceConfig() });
   }
   function message(v, role, m) {
     const peer = v[other(role)], self = v[role], call = v.call;
@@ -53,21 +67,25 @@ export function voiceSignaling() {
       if (m.type !== 'accept') return;
       clearTimeout(call.timer);
       call.phase = 'accepted';
-      const info = { type: 'accepted', callId, ...iceConfig() };
+      call.recover = !!(self.recovery && peer.recovery);
+      call.round = 0;
+      const info = { type: 'accepted', callId, recover: call.recover, ...iceConfig() };
       send(self, info);
       return send(peer, info);
     }
+    if (call.recover && (m.round ?? 0) !== call.round) return;
+    if (m.type === 'restart' && call.recover && !call.grace) return restart(v);
     if (m.type === 'ice') {
       if (++call.candidates > 160 || typeof m.candidate !== 'string' || m.candidate.length > 2048 ||
           !m.candidate.startsWith('candidate:') || typeof m.mid !== 'string' || m.mid.length > 32 || m.index !== 0) return;
-      return send(peer, { type: 'ice', callId, candidate: m.candidate, mid: m.mid, index: 0 });
+      return send(peer, { type: 'ice', callId, round: call.round, candidate: m.candidate, mid: m.mid, index: 0 });
     }
     if ((m.type === 'offer' && caller && call.phase === 'accepted') ||
         (m.type === 'answer' && !caller && call.phase === 'offer')) {
       if (typeof m.sdp !== 'string' || !m.sdp.startsWith('v=0') || !/^m=audio /m.test(m.sdp) ||
           (m.sdp.match(/^m=/gm) || []).length !== 1) return finish(v, 'invalid');
       call.phase = m.type;
-      send(peer, { type: m.type, callId, sdp: m.sdp });
+      send(peer, { type: m.type, callId, round: call.round, sdp: m.sdp });
     }
   }
   return {
@@ -75,16 +93,27 @@ export function voiceSignaling() {
       if (!session || session.state !== 'sharing' || !session.voiceReady || !role)
         return socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       const v = session.voice ??= {};
-      if (v[role]) return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+      const resume = req.headers['x-resume-call'];
+      const validResume = resume && v.call?.recover && resume === v.call.callId && req.headers['x-voice-recovery'] === '1';
+      if ((resume && !validResume) || (!validResume && (v[role] || v.call?.grace))) return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
       sockets.handleUpgrade(req, socket, head, ws => {
+        const previous = v[role];
         v[role] = ws;
+        previous?.terminate();
+        ws.recovery = req.headers['x-voice-recovery'] === '1';
         let count = 0, start = Date.now();
         ws.on('error', () => ws.terminate());
-        ws.on('close', () => {
+        ws.on('close', code => {
           if (v[role] !== ws) return;
           v[role] = null;
-          finish(v, 'lost');
-          update(v);
+          if (code === 1006 && v.call?.recover) {
+            // Voice traffic never refreshes the screen session lease.
+            v.call.grace ??= setTimeout(() => { finish(v, 'lost'); update(v); }, 10000).unref();
+            send(v[other(role)], { type: 'interrupted', callId: v.call.callId });
+          } else {
+            finish(v, 'lost');
+            update(v);
+          }
         });
         ws.on('message', (data, binary) => {
           if (v[role] !== ws) return;
@@ -93,6 +122,7 @@ export function voiceSignaling() {
           try { message(v, role, JSON.parse(data.toString())); } catch { ws.terminate(); }
         });
         update(v);
+        if (validResume) restart(v);
       });
     },
     close(session) {

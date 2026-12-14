@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import { makeRelay } from './server.mjs';
 
-async function pair(t, modern = true) {
+async function pair(t, modern = true, recovery = false) {
   let now = 0;
   const relay = makeRelay({ now: () => now });
   relay.listen(0, '127.0.0.1');
@@ -20,9 +20,10 @@ async function pair(t, modern = true) {
   const status = async () => (await post(host.id + '/status', host.token)).json();
   const stop = () => post(host.id + '/close', host.token);
   t.after(async () => { await stop(); relay.closeAllConnections(); relay.close(); });
-  const dial = (key) => {
+  const dial = (key, resume) => {
     const ws = new WebSocket(url.replace('http', 'ws') + '/voice/v1/signal', {
-      headers: { 'X-Session': host.id, Authorization: `Bearer ${key}` },
+      headers: { 'X-Session': host.id, ...(recovery ? { 'X-Voice-Recovery': '1' } : {}),
+        ...(resume ? { 'X-Resume-Call': resume } : {}), Authorization: `Bearer ${key}` },
     });
     ws.on('error', () => {});
     const messages = [];
@@ -51,7 +52,7 @@ async function pair(t, modern = true) {
   if (!modern) { await deny(view.token); return; }
   const h = dial(host.token), v = dial(view.token);
   await Promise.all([h.take('available'), v.take('available')]);
-  return { h, v, status, stop, expire: () => { now += 9000; return post(host.id + '/status', host.token); } };
+  return { h, v, status, stop, resume: id => dial(view.token, id), expire: () => { now += 9000; return post(host.id + '/status', host.token); } };
 }
 
 const audio = { sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' };
@@ -96,4 +97,44 @@ test('语音链路意外断开不结束画面或操控，过期会关闭语音',
   const closed = once(h.ws, 'close');
   assert.equal((await expire()).status, 404);
   await closed;
+});
+
+test('语音信令恢复限定当前通话，忽略旧轮次，最多重建两次且挂断不可恢复', async t => {
+  const { h, v, resume, status } = await pair(t, true, true);
+  h.send('invite');
+  const { callId } = await v.take('incoming');
+  v.send('accept', callId);
+  assert.equal((await h.take('accepted')).recover, true);
+  v.ws.terminate();
+  await h.take('interrupted');
+  const deny = async id => {
+    const { ws } = resume(id);
+    const [, res] = await once(ws, 'unexpected-response');
+    res.resume(); ws.terminate();
+    assert.equal(res.statusCode, 409);
+  };
+  await deny('wrong-id');
+  const next = resume(callId);
+  assert.equal((await next.take('restart')).round, 1);
+  assert.equal((await h.take('restart')).round, 1);
+  h.send('offer', callId, audio);
+  h.send('offer', callId, { ...audio, round: 1 });
+  assert.equal((await next.take('offer')).round, 1);
+  next.send('answer', callId, { ...audio, round: 1 });
+  await h.take('answer');
+  h.send('restart', callId, { round: 1 });
+  next.send('restart', callId, { round: 1 });
+  assert.equal((await h.take('restart')).round, 2);
+  assert.equal((await next.take('restart')).round, 2);
+  next.send('restart', callId, { round: 2 });
+  await h.take('ended');
+  await deny(callId);
+  assert.equal((await status()).state, 'sharing');
+  h.send('invite');
+  const second = (await next.take('incoming')).callId;
+  next.send('accept', second);
+  await h.take('accepted');
+  h.send('hangup', second);
+  await h.take('ended');
+  await deny(second);
 });

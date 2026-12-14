@@ -1,0 +1,19 @@
+[Unit]
+Description=Phone Assist TURN
+After=network-online.target
+
+[Service]
+User=coturn
+Group=coturn
+RuntimeDirectory=phone-assist-turn
+ExecStart=/usr/bin/turnserver -c /etc/phone-assist/turnserver.conf
+Restart=on-failure
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=160M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

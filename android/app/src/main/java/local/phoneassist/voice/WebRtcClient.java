@@ -38,7 +38,7 @@ final class WebRtcClient implements PeerConnection.Observer {
             try { task.run(); } catch (Exception | LinkageError e) { event.accept("failed"); }
         });
     }
-    void start(Context context, JSONObject config, boolean caller) {
+    void start(Context context, JSONObject config, boolean caller, boolean muted) {
         run(() -> {
             if (!initialized) {
                 PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context)
@@ -70,6 +70,8 @@ final class WebRtcClient implements PeerConnection.Observer {
                 constraints.optional.add(new MediaConstraints.KeyValuePair(key, "true"));
             source = factory.createAudioSource(constraints);
             track = factory.createAudioTrack("microphone", source);
+            module.setMicrophoneMute(muted);
+            track.setEnabled(!muted);
             var sender = pc.addTrack(track, List.of("voice"));
             var params = sender.getParameters();
             for (var encoding : params.encodings) encoding.maxBitrateBps = 24000;
@@ -119,7 +121,7 @@ final class WebRtcClient implements PeerConnection.Observer {
         switch (state) {
             case CONNECTED -> event.accept("connected");
             case DISCONNECTED -> event.accept("disconnected");
-            case FAILED, CLOSED -> event.accept("failed");
+            case FAILED, CLOSED -> event.accept("disconnected");
             default -> { }
         }
     }
@@ -132,6 +134,18 @@ final class WebRtcClient implements PeerConnection.Observer {
     public void onRemoveStream(MediaStream s) { }
     public void onDataChannel(DataChannel c) { }
     public void onRenegotiationNeeded() { }
+    private final VoiceStats stats = new VoiceStats();
+    void sample(Consumer<String> result) {
+        RTC.execute(() -> {
+            if (closed || pc == null) return;
+            try {
+                pc.getStats(report -> {
+                    try { if (!closed) result.accept(stats.describe(report.getStatsMap())); }
+                    catch (RuntimeException ignored) { /* A missing counter must never terminate voice. */ }
+                });
+            } catch (RuntimeException ignored) { }
+        });
+    }
     void mute(boolean muted) { run(() -> { module.setMicrophoneMute(muted); track.setEnabled(!muted); }); }
     private static void release(Runnable action) {
         try { action.run(); } catch (RuntimeException | LinkageError ignored) { }

@@ -35,7 +35,29 @@ public final class VoiceManager {
     String generation;
     private boolean closed, caller, ready, muted;
     private State state = State.IDLE;
-    private String notice = "";
+    private String notice = "", quality = "";
+    private int round, attempts;
+    private boolean recover, resuming;
+    private final Runnable restart = this::requestRestart;
+    private final Runnable sample = this::sampleStats;
+    public Runnable statsObserver;
+    public String quality() { return quality; }
+    public boolean speaker() { return service != null && service.speaker(); }
+    public void toggleRoute() {
+        if (service == null) return;
+        if (!service.toggleRoute()) android.widget.Toast.makeText(context, "当前设备不支持此音频输出", android.widget.Toast.LENGTH_SHORT).show();
+        MAIN.postDelayed(this::changed, 350);
+    }
+    private void sampleStats() {
+        if (state != State.ACTIVE || rtc == null) return;
+        WebRtcClient source = rtc;
+        source.sample(value -> MAIN.post(() -> {
+            if (source != rtc || state != State.ACTIVE) return;
+            quality = value;
+            if (statsObserver != null) statsObserver.run();
+        }));
+        MAIN.postDelayed(sample, 2000);
+    }
     private long connectedAt;
     public Runnable observer;
     private final Runnable timeout = () -> finish("语音连接超时", true);
@@ -59,7 +81,9 @@ public final class VoiceManager {
     }
     private void connect() {
         if (closed) return;
-        socket = CLIENT.newWebSocket(request, new WebSocketListener() {
+        var builder = request.newBuilder().header("X-Voice-Recovery", "1");
+        if (resuming) builder.header("X-Resume-Call", id);
+        socket = CLIENT.newWebSocket(builder.build(), new WebSocketListener() {
             public void onMessage(WebSocket ws, String text) {
                 MAIN.post(() -> {
                     if (socket != ws || closed) return;
@@ -75,13 +99,20 @@ public final class VoiceManager {
         socket = null;
         if (ws != null) ws.cancel();
         ready = false;
+        if (recover && connectedAt != 0 && attempts < 2 && round < 2) {
+            resuming = true;
+            interrupted();
+            MAIN.removeCallbacks(restart);
+            MAIN.postDelayed(retry, ++attempts * 700L);
+            return;
+        }
         finish("语音暂不可用", false);
         MAIN.postDelayed(retry, 5000);
     }
     private void send(JSONObject message) { send(message, id); }
     private void send(JSONObject message, String call) {
         try {
-            if (socket == null || !socket.send(message.put("callId", call).toString())) lost(socket);
+            if (socket == null || !socket.send(message.put("callId", call).put("round", round).toString())) lost(socket);
         } catch (Exception e) { lost(socket); }
     }
     private void send(String type) {
@@ -92,6 +123,7 @@ public final class VoiceManager {
         switch (type) {
             case "available" -> {
                 ready = m.getBoolean("ready");
+                if (!ready && resuming) return;
                 if (!ready && state != State.IDLE) finish("对方语音已断开", false);
                 else { if (ready) notice = ""; changed(); }
             }
@@ -123,28 +155,71 @@ public final class VoiceManager {
                         state = State.CONNECTING;
                         deadline(15);
                         if (!service.focus()) { finish("无法使用通话音频", true); return; }
-                        String key = generation;
-                        rtc = new WebRtcClient(data -> MAIN.post(() -> { if (key.equals(generation)) send(data); }),
-                                event -> MAIN.post(() -> { if (key.equals(generation)) onRtc(event); }));
-                        rtc.start(context, m, caller);
-                        changed();
+                        recover = m.optBoolean("recover");
+                        startMedia(m);
                     }
-                    case "ice", "offer", "answer" -> { if (rtc != null) rtc.receive(m); }
+                    case "interrupted" -> {
+                        if (recover && rtc != null) { interrupted(); MAIN.removeCallbacks(restart); }
+                    }
+                    case "restart" -> {
+                        int next = m.optInt("round");
+                        if (recover && rtc != null && next > round && next <= 2) {
+                            interrupted();
+                            resuming = false;
+                            ready = true;
+                            round = next;
+                            startMedia(m);
+                            if (round < 2) MAIN.postDelayed(restart, 3800);
+                        }
+                    }
+                    case "ice", "offer", "answer" -> {
+                        if (rtc != null && m.optInt("round") == round) rtc.receive(m);
+                    }
                 }
             }
         }
     }
+    private void startMedia(JSONObject config) {
+        MAIN.removeCallbacks(restart);
+        if (rtc != null) rtc.close();
+        quality = "";
+        String key = generation;
+        int epoch = round;
+        rtc = new WebRtcClient(data -> MAIN.post(() -> {
+            if (key.equals(generation) && epoch == round && !resuming) send(data);
+        }), event -> MAIN.post(() -> {
+            if (key.equals(generation) && epoch == round && !resuming) onRtc(event);
+        }));
+        rtc.start(context, config, caller, muted);
+        changed();
+    }
+    private void interrupted() {
+        if (state == State.INTERRUPTED) return;
+        state = State.INTERRUPTED;
+        deadline(10);
+        MAIN.removeCallbacks(sample);
+        changed();
+    }
+    private void requestRestart() {
+        if (state == State.INTERRUPTED && socket != null && !resuming && round < 2) send("restart");
+    }
     private void onRtc(String event) {
         switch (event) {
             case "connected" -> {
+                MAIN.removeCallbacks(restart);
+                MAIN.removeCallbacks(sample);
                 deadline(0);
                 state = State.ACTIVE;
+                MAIN.postDelayed(sample, 1000);
                 if (connectedAt == 0) connectedAt = SystemClock.elapsedRealtime();
                 service.refresh();
                 changed();
             }
             case "disconnected" -> {
-                if (state == State.ACTIVE) { state = State.INTERRUPTED; deadline(10); changed(); }
+                if (state == State.ACTIVE) {
+                    interrupted();
+                    if (recover) MAIN.postDelayed(restart, 1300);
+                }
             }
             default -> finish("语音连接失败", true);
         }
@@ -181,6 +256,11 @@ public final class VoiceManager {
     }
     private void finish(String reason, boolean tellPeer) {
         deadline(0);
+        MAIN.removeCallbacks(sample);
+        MAIN.removeCallbacks(restart);
+        boolean reconnectIdle = resuming && !closed;
+        recover = resuming = false;
+        quality = "";
         dismissInvite();
         String oldId = id;
         State previous = state;
@@ -189,8 +269,16 @@ public final class VoiceManager {
         generation = null;
         if (rtc != null) { rtc.close(); rtc = null; }
         if (service != null) { service.release(); service = null; }
-        if (tellPeer && !oldId.isEmpty()) send(previous == State.INCOMING ? "reject" : "hangup");
+        if (tellPeer && !oldId.isEmpty() && socket != null) send(previous == State.INCOMING ? "reject" : "hangup");
         else if (tellPeer && previous == State.RINGING && !closed && socket != null) lost(socket);
+        if (reconnectIdle) {
+            MAIN.removeCallbacks(retry);
+            if (socket != null) socket.close(1000, null);
+            socket = null;
+            ready = false;
+            MAIN.postDelayed(retry, 1500);
+        }
+        round = attempts = 0;
         id = "";
         connectedAt = 0;
         muted = false;
@@ -199,7 +287,7 @@ public final class VoiceManager {
     }
     public void close() {
         closed = true;
-        observer = null;
+        observer = statsObserver = null;
         MAIN.removeCallbacks(retry);
         finish("", false);
         if (socket != null) socket.cancel();
