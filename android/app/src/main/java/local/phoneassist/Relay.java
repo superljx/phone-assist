@@ -52,6 +52,11 @@ final class Relay {
     record Grant(Relay relay, String id, String token, String invite) {
         private String path(String action) { return "/v4/" + id + "/" + action; }
 
+        Request voice() {
+            return new Request.Builder().url(relay.origin + "/voice/v1/signal")
+                    .header("X-Session", id).header("Authorization", "Bearer " + token).build();
+        }
+
         Request stream(String role) {
             return new Request.Builder().url(relay.origin + path(role))
                     .header("Authorization", "Bearer " + token).build();
@@ -136,7 +141,7 @@ final class Relay {
                 .post(RequestBody.create(request, contentType == null ? null : MediaType.get(contentType)));
         if (token != null) post.header("Authorization", "Bearer " + token);
         if ("/v4/join".equals(path)) post.header("X-View-Jpeg-Edge", Integer.toString(FrameQuality.VIEW_EDGE));
-        if ("/v4/join".equals(path) || "/v4/create".equals(path)) post.header("X-Stream-Recovery", "1");
+        if ("/v4/join".equals(path) || "/v4/create".equals(path)) post.header("X-Stream-Recovery", "1").header("X-Voice", "1");
         if (previous > 0) post.header("X-Last-Frame", Integer.toString(previous));
         if (captureSeq > 0) post.header("X-Capture-Seq", Integer.toString(captureSeq));
         if (parallel) post.header("X-Frame-Pipeline", "1");

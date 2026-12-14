@@ -1,3 +1,4 @@
+import { voiceSignaling } from './voice/signaling.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -81,6 +82,7 @@ function send(ws, object) {
 export function makeRelay({
   now = () => performance.now(), leaseMs = 8_000, inviteMs = 120_000, maxSessions = 16, log = () => {},
 } = {}) {
+  const voice = voiceSignaling();
   const sessions = new Map();
   const invites = new Map();
   const sockets = new WebSocketServer({ noServer: true, clientTracking: false,
@@ -90,6 +92,7 @@ export function makeRelay({
   function close(s, reason) {
     if (!sessions.delete(s.id)) return;
     if (reason) log(`end transport=${s.transport ?? 'pending'} reason=${reason}`);
+    voice.close(s);
     invites.delete(s.invite);
     s.frame = s.tap = null;
     clearTimeout(s.streamTimer);
@@ -107,7 +110,7 @@ export function makeRelay({
 
   const snapshot = (s) => ({ type: 'state', state: s.state, canControl: s.canTap, transport: s.transport,
     ...(s.version === '4' ? { framePipeline: FRAME_PIPELINE, streamWindow: streamWindow(s),
-      viewerJpegEdge: s.viewerJpegEdge } : {}) });
+      voice: !!s.voiceReady, viewerJpegEdge: s.viewerJpegEdge } : {}) });
   function state(s) {
     const update = snapshot(s);
     send(s.hostSocket, update);
@@ -244,6 +247,7 @@ export function makeRelay({
           transport: null, hostSocket: null, viewSocket: null, hostReady: false, viewReady: false,
           sent: [], outstanding: [], viewAck: 0, wsPending: null,
           frameWaiters: new Set(), pipelineSent: 0, captureSeq: 0, viewerJpegEdge: LEGACY_JPEG_EDGE,
+          hostVoice: pairing[1] === '4' && req.headers['x-voice'] === '1',
           hostRecovery: pairing[1] === '4' && req.headers['x-stream-recovery'] === '1', viewRecovery: false };
         sessions.set(s.id, s);
         invites.set(s.invite, s);
@@ -257,6 +261,7 @@ export function makeRelay({
         if (s.version === '4' && req.headers['x-view-jpeg-edge'] === String(HIGH_JPEG_EDGE)) {
           s.viewerJpegEdge = HIGH_JPEG_EDGE;
         }
+        s.voiceReady = s.hostVoice && req.headers['x-voice'] === '1';
         s.viewRecovery = s.version === '4' && req.headers['x-stream-recovery'] === '1';
         s.viewSeen = t;
         s.state = 'requested';
@@ -427,6 +432,13 @@ export function makeRelay({
     }
   });
   server.on('upgrade', (req, socket, head) => {
+    if (req.url === '/voice/v1/signal') {
+      sweep(now());
+      const session = sessions.get(req.headers['x-session']);
+      const key = auth(req);
+      const role = session && (equal(key, session.host) ? 'host' : equal(key, session.viewer) ? 'view' : null);
+      return voice.upgrade(req, socket, head, session, role);
+    }
     const match = /^\/v([234])\/([A-Za-z0-9_-]{22})\/(host|view)$/.exec(req.url);
     sweep(now());
     const s = match && sessions.get(match[2]);
@@ -533,6 +545,7 @@ export function makeRelay({
   server.on('close', () => {
     clearInterval(timer);
     clearInterval(keepAlive);
+    voice.shutdown();
     sockets.close();
   });
   return server;

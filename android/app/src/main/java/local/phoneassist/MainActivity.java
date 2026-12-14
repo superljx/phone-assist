@@ -1,5 +1,6 @@
 package local.phoneassist;
 
+import local.phoneassist.voice.VoiceManager;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
@@ -60,6 +61,11 @@ public final class MainActivity extends Activity {
     private static final int RECORD = 12;
     private static final int NOTIFY = 13;
     private AssistUi ui;
+    private VoicePanel voicePanel;
+    private VoiceManager permissionOwner;
+    private String permissionCall;
+    private boolean grantedMic;
+    private static final int MIC = 14;
     private final Runnable observer = this::render;
     private String origin = "";
     private String inviteText = "";
@@ -90,6 +96,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         visible = false;
+        detachVoice();
         if (HostSession.observer == observer) HostSession.observer = null;
         if (busy) {
             busy = false;
@@ -102,6 +109,7 @@ public final class MainActivity extends Activity {
 
     private void render() {
         if (!visible) return;
+        detachVoice();
         boolean watching = viewer != null;
         int barMode = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS |
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
@@ -145,6 +153,7 @@ public final class MainActivity extends Activity {
                 root.addView(footer, footerParams);
                 ui.space(footer, 8);
                 boolean started = host.phase == HostSession.Phase.SHARING;
+                if (host.voice != null) attachVoice(footer, host.voice, false);
                 ui.button(footer, started ? "结束共享" : "取消协助", AssistUi.Action.STOP,
                         () -> host.end(started ? "你已结束共享" : "你已取消协助"));
             }
@@ -369,8 +378,76 @@ public final class MainActivity extends Activity {
         ui.pad(viewerEmpty, 14, 4);
         stage.addView(viewerEmpty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
         ui.space(root, 8);
-        Viewer current = viewer;
-        ui.button(root, "结束观看", AssistUi.Action.STOP_DARK, () -> current.end("你已结束观看"));
+        viewer.actions = ui.column();
+        root.addView(viewer.actions, -1, -2);
+        viewerButtons(viewer);
+    }
+
+    private void viewerButtons(Viewer current) {
+        current.actions.removeAllViews();
+        if (current.voice != null) attachVoice(current.actions, current.voice, true);
+        else ui.button(current.actions, "结束观看", AssistUi.Action.STOP_DARK, () -> current.end("你已结束观看"));
+    }
+
+    private void attachVoice(LinearLayout parent, VoiceManager voice, boolean dark) {
+        detachVoice();
+        voicePanel = new VoicePanel(this, ui, parent, voice, dark);
+        voicePanel.refresh();
+    }
+
+    private void detachVoice() {
+        if (voicePanel != null) voicePanel.detach();
+        voicePanel = null;
+    }
+
+    void stopViewing() { if (viewer != null) viewer.end("你已结束观看"); }
+
+    void requestVoice(VoiceManager voice) {
+        if (!visible || !hasWindowFocus() || permissionOwner != null) return;
+        permissionOwner = voice;
+        permissionCall = voice.callId();
+        HostSession h = HostSession.active;
+        if (h != null) h.protectingMic = true;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            grantedMic = true;
+            completeMic();
+        } else {
+            try { requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC); }
+            catch (RuntimeException e) { cancelMic(); }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        super.onRequestPermissionsResult(code, names, results);
+        if (code != MIC || permissionOwner == null) return;
+        if (results.length == 0 || results[0] != PackageManager.PERMISSION_GRANTED) cancelMic();
+        else { grantedMic = true; completeMic(); }
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) completeMic();
+    }
+
+    private void completeMic() {
+        if (permissionOwner == null || !grantedMic || !visible || !hasWindowFocus()) return;
+        if (voicePanel != null && voicePanel.voice == permissionOwner)
+            permissionOwner.begin(this, permissionCall);
+        clearMic();
+    }
+    private void cancelMic() {
+        if (permissionOwner.callId().equals(permissionCall)) permissionOwner.denied();
+        clearMic();
+    }
+    private void clearMic() {
+        HostSession h = HostSession.active;
+        if (h != null && h.voice == permissionOwner) h.protectingMic = false;
+        permissionOwner = null;
+        grantedMic = false;
+    }
+    @Override protected void onDestroy() {
+        if (permissionOwner != null) clearMic();
+        super.onDestroy();
     }
 
     private void updateViewer(Viewer current) {
@@ -507,6 +584,8 @@ public final class MainActivity extends Activity {
 
     private final class Viewer {
         private final Relay.Grant grant;
+        private LinearLayout actions;
+        private VoiceManager voice;
         private final Stream.Probe stream;
         private final Relay.Poll poll;
         private final Relay.Latest<QueuedGesture> gestures;
@@ -587,6 +666,10 @@ public final class MainActivity extends Activity {
             if (!"sharing".equals(remote) || (!"http".equals(mode) && !"ws".equals(mode)) ||
                     mode.equals(transport)) return;
             recovering = false;
+            if (transport.isEmpty() && state.optBoolean("voice")) {
+                voice = new VoiceManager(MainActivity.this, grant.voice());
+                viewerButtons(this);
+            }
             canControl = state.optBoolean("canControl");
             selectedAt = SystemClock.elapsedRealtime();
             httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
@@ -699,6 +782,7 @@ public final class MainActivity extends Activity {
                 pending.set(null);
             }
             Log.i(Relay.LOG, "end role=view mode=" + transport + " reason=" + notice);
+            if (voice != null) voice.close();
             target = null;
             if (framePolls != null) for (Relay.Poll lane : framePolls) lane.close();
             poll.close();

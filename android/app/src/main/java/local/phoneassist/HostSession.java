@@ -1,5 +1,6 @@
 package local.phoneassist;
 
+import local.phoneassist.voice.VoiceManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -45,6 +46,8 @@ final class HostSession {
     private volatile boolean ended;
     Phase phase = Phase.INVITE;
     CaptureService capture;
+    VoiceManager voice;
+    boolean protectingMic;
     boolean canTap;
 
     HostSession(Relay.Grant grant) {
@@ -125,6 +128,8 @@ final class HostSession {
             boolean fallback = "ws".equals(transport) && "http".equals(mode);
             if ((!fallback && phase != Phase.STARTING) || (!"http".equals(mode) && !"ws".equals(mode))) return;
             phase = Phase.SHARING;
+            if (!fallback && state.optBoolean("voice") && capture != null)
+                voice = new VoiceManager(capture, grant.voice());
             window = Math.max(1, Math.min(16, state.optInt("streamWindow", Stream.WINDOW)));
             httpLanes = Math.max(1, Math.min(Relay.FRAME_PIPELINE, state.optInt("framePipeline", 1)));
             if ("http".equals(mode)) upload = new Relay.Latest<>(httpLanes, this::publish);
@@ -185,6 +190,7 @@ final class HostSession {
         phase = Phase.ENDED;
         if (active == this) active = null;
         notice = reason;
+        if (voice != null) voice.close();
         if (capture != null) capture.endCapture();
         poll.close();
         if (upload != null) upload.close();

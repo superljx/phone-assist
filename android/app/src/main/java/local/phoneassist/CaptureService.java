@@ -299,6 +299,9 @@ public final class CaptureService extends Service {
 
     void dispatch(double x, double y, double endX, double endY, int durationMs, boolean swipe) {
         if (host == null || HostSession.active != host || !geometryConfirmed || locked() || !currentGeometry()) return;
+        // No remote gestures on the local voice UI, incoming invitation or system permission prompt.
+        if (host.protectingMic || (host.voice != null && (HostSession.observer != null ||
+                host.voice.state() == local.phoneassist.voice.VoiceManager.State.INCOMING))) return;
         if (!coordinate(x) || !coordinate(y) || !coordinate(endX) || !coordinate(endY) ||
                 (swipe && (durationMs < 100 || durationMs > 650))) return;
         TapAccessibility.gesture(pixel(x, size.x), pixel(y, size.y), pixel(endX, size.x), pixel(endY, size.y),
